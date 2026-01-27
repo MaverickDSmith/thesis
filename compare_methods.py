@@ -362,8 +362,30 @@ def analyze_method(method_name, base_dir, original_dir, num_points=2048):
                 results['summary']['total_time'] / results['summary']['total_files']
             )
 
-    # Estimate compression ratio (vs raw float32 points)
-    raw_size_per_file = num_points * 3 * 4  # N points * 3 coords * 4 bytes
+    # Estimate compression ratio using appropriate baseline per method type
+    # Voxel/occupancy methods: baseline = raw binary occupancy grid = (resolution+1)^3 / 8 bytes
+    # Point-based methods: baseline = raw float32 point cloud = N * 3 * 4 bytes
+    OCCUPANCY_METHODS = {
+        'binary_encoder_distance', 'binary_encoder_approx',
+        'voxel_grid', 'voxel_grid_sc', 'rle_voxel',
+        'binary_octree_sc', 'adaptive_voxel',
+    }
+
+    if method_name in OCCUPANCY_METHODS:
+        # Default resolution=32 → (32+1)^3 / 8 = 35937 / 8 ≈ 4493 bytes
+        resolution = 32  # default
+        # Try to read actual resolution from metadata
+        if os.path.exists(train_meta_file):
+            with open(train_meta_file, 'r') as f:
+                meta = json.load(f)
+            config = meta.get('config', {})
+            resolution = config.get('resolution', config.get('slices', 32))
+        raw_size_per_file = ((resolution + 1) ** 3) / 8  # bytes
+        results['summary']['compression_ratio_type'] = 'occupancy_grid'
+    else:
+        raw_size_per_file = num_points * 3 * 4  # N points * 3 coords * 4 bytes (float32)
+        results['summary']['compression_ratio_type'] = 'point_cloud'
+
     if results['summary']['avg_file_size'] > 0:
         results['summary']['compression_ratio'] = (
             raw_size_per_file / results['summary']['avg_file_size']
