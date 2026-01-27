@@ -31,6 +31,15 @@ warnings.filterwarnings('ignore')
 # Add parent directory to path
 sys.path.append(os.path.dirname(os.path.abspath(__file__)))
 
+# Method classification: compression methods vs spatial data structures
+COMPRESSION_METHOD_NAMES = {
+    'binary_encoder_distance', 'binary_encoder_approx', 'binary_octree_sc',
+    'voxel_grid', 'voxel_grid_sc', 'rle_voxel', 'quantized_points', 'adaptive_voxel',
+}
+SPATIAL_INDEX_METHOD_NAMES = {
+    'octree', 'binary_octree', 'kdtree', 'bsp_tree',
+}
+
 
 def compute_chamfer_distance(points1, points2):
     """
@@ -410,76 +419,125 @@ def compare_all_methods(base_dir, original_dir, output_dir, num_points=2048):
     print(f"\nComparison complete! Results saved to {output_dir}")
 
 
+def _write_method_table(f, methods_items):
+    """Write a summary table for a group of methods."""
+    header_fmt = (f"{'Method':<25} {'Files':>8} {'Avg Size':>12} {'Avg Size Std':>12} "
+                  f"{'Time/File':>12} {'Time Std':>12} "
+                  f"{'Comp Ratio':>10} {'Baseline':>12} "
+                  f"{'Chamfer':>10} {'Hausdorff':>10}\n")
+    f.write(header_fmt)
+    f.write("-" * 140 + "\n")
+
+    sorted_methods = sorted(
+        methods_items,
+        key=lambda x: x[1]['summary']['avg_file_size']
+    )
+
+    for method, result in sorted_methods:
+        summary = result['summary']
+        ratio_type = summary.get('compression_ratio_type', 'N/A')
+        size_std = summary.get('file_size_std', 0)
+        time_std = summary.get('time_per_file_std', 0)
+
+        f.write(f"{method:<25} "
+               f"{summary['total_files']:>8d} "
+               f"{summary['avg_file_size']/1024:>10.2f} KB "
+               f"{size_std/1024:>10.2f} KB "
+               f"{summary['avg_time_per_file']:>10.4f} s "
+               f"{time_std:>10.4f} s "
+               f"{summary['compression_ratio']:>10.2f}x "
+               f"{ratio_type:>12} ")
+
+        if summary['avg_chamfer_distance'] is not None:
+            f.write(f"{summary['avg_chamfer_distance']:>10.6f} ")
+        else:
+            f.write(f"{'N/A':>10} ")
+
+        if summary.get('avg_hausdorff_distance') is not None:
+            f.write(f"{summary['avg_hausdorff_distance']:>10.6f}")
+        else:
+            f.write(f"{'N/A':>10}")
+
+        f.write("\n")
+
+
 def generate_summary_report(all_results, output_dir):
     """Generate human-readable summary report."""
     report_file = os.path.join(output_dir, 'comparison_summary.txt')
 
+    # Split methods into compression vs spatial index groups
+    compression_results = {k: v for k, v in all_results.items()
+                          if k in COMPRESSION_METHOD_NAMES}
+    spatial_results = {k: v for k, v in all_results.items()
+                      if k in SPATIAL_INDEX_METHOD_NAMES}
+    # Any unclassified methods go into compression group
+    other_results = {k: v for k, v in all_results.items()
+                    if k not in COMPRESSION_METHOD_NAMES and k not in SPATIAL_INDEX_METHOD_NAMES}
+    if other_results:
+        compression_results.update(other_results)
+
     with open(report_file, 'w') as f:
-        f.write("="*80 + "\n")
+        f.write("=" * 140 + "\n")
         f.write("COMPRESSION METHODS COMPARISON SUMMARY\n")
-        f.write("="*80 + "\n\n")
+        f.write("=" * 140 + "\n\n")
 
-        # Summary table
-        f.write("Method Comparison:\n")
-        f.write("-"*80 + "\n")
-        f.write(f"{'Method':<25} {'Files':>8} {'Avg Size':>12} {'Time/File':>12} "
-                f"{'Comp Ratio':>10} {'Chamfer':>10}\n")
-        f.write("-"*80 + "\n")
+        # --- Compression Methods group ---
+        if compression_results:
+            f.write("Compression Methods:\n")
+            f.write("-" * 140 + "\n")
+            _write_method_table(f, compression_results.items())
+            f.write("-" * 140 + "\n\n")
 
-        sorted_methods = sorted(
-            all_results.items(),
-            key=lambda x: x[1]['summary']['avg_file_size']
-        )
+        # --- Spatial Data Structures group ---
+        if spatial_results:
+            f.write("Spatial Data Structures (not compression):\n")
+            f.write("-" * 140 + "\n")
+            _write_method_table(f, spatial_results.items())
+            f.write("-" * 140 + "\n\n")
 
-        for method, result in sorted_methods:
-            summary = result['summary']
-            f.write(f"{method:<25} "
-                   f"{summary['total_files']:>8d} "
-                   f"{summary['avg_file_size']/1024:>10.2f} KB "
-                   f"{summary['avg_time_per_file']:>10.4f} s "
-                   f"{summary['compression_ratio']:>10.2f}x ")
+        # Best methods by metric (only from compression group)
+        f.write("Best Compression Methods by Metric:\n")
+        f.write("-" * 140 + "\n")
 
-            if summary['avg_chamfer_distance'] is not None:
-                f.write(f"{summary['avg_chamfer_distance']:>10.6f}")
-            else:
-                f.write(f"{'N/A':>10}")
-
-            f.write("\n")
-
-        f.write("-"*80 + "\n\n")
-
-        # Best methods by metric
-        f.write("Best Methods by Metric:\n")
-        f.write("-"*80 + "\n")
+        eval_results = compression_results if compression_results else all_results
 
         # Smallest file size
-        best_size = min(all_results.items(),
+        best_size = min(eval_results.items(),
                        key=lambda x: x[1]['summary']['avg_file_size'])
         f.write(f"Smallest File Size: {best_size[0]} "
                f"({best_size[1]['summary']['avg_file_size']/1024:.2f} KB)\n")
 
         # Fastest
-        best_speed = min(all_results.items(),
+        best_speed = min(eval_results.items(),
                         key=lambda x: x[1]['summary']['avg_time_per_file'])
         f.write(f"Fastest: {best_speed[0]} "
                f"({best_speed[1]['summary']['avg_time_per_file']:.4f} s/file)\n")
 
         # Best compression ratio
-        best_ratio = max(all_results.items(),
+        best_ratio = max(eval_results.items(),
                         key=lambda x: x[1]['summary']['compression_ratio'])
         f.write(f"Best Compression Ratio: {best_ratio[0]} "
                f"({best_ratio[1]['summary']['compression_ratio']:.2f}x)\n")
 
         # Most accurate (lowest Chamfer distance)
-        methods_with_accuracy = {k: v for k, v in all_results.items()
+        methods_with_accuracy = {k: v for k, v in eval_results.items()
                                 if v['summary']['avg_chamfer_distance'] is not None}
         if methods_with_accuracy:
             best_accuracy = min(methods_with_accuracy.items(),
                               key=lambda x: x[1]['summary']['avg_chamfer_distance'])
-            f.write(f"Most Accurate: {best_accuracy[0]} "
+            f.write(f"Most Accurate (Chamfer): {best_accuracy[0]} "
                    f"(Chamfer: {best_accuracy[1]['summary']['avg_chamfer_distance']:.6f})\n")
 
-        f.write("-"*80 + "\n")
+        # Most accurate (lowest Hausdorff distance)
+        methods_with_hausdorff = {k: v for k, v in eval_results.items()
+                                 if v['summary'].get('avg_hausdorff_distance') is not None}
+        if methods_with_hausdorff:
+            best_hausdorff = min(methods_with_hausdorff.items(),
+                               key=lambda x: x[1]['summary']['avg_hausdorff_distance'])
+            f.write(f"Most Accurate (Hausdorff): {best_hausdorff[0]} "
+                   f"(Hausdorff: {best_hausdorff[1]['summary']['avg_hausdorff_distance']:.6f})\n")
+
+        f.write("-" * 140 + "\n")
 
     print(f"Saved summary report to {report_file}")
 

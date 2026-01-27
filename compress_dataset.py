@@ -390,23 +390,30 @@ def main():
 
     args = parser.parse_args()
 
-    # Configure methods
-    methods_config = {
-        # Binary encoder methods (existing)
+    # Configure methods - split into compression methods and spatial data structures
+    # COMPRESSION_METHODS: actual compression algorithms that reduce data size
+    COMPRESSION_METHODS = {
         'binary_encoder_distance': {'slices': args.slices},
         'binary_encoder_approx': {'slices': args.slices},
-
-        # New compression methods
-        'octree': {'max_depth': args.octree_depth},
-        'binary_octree': {'max_depth': args.octree_depth},
         'binary_octree_sc': {'max_depth': args.octree_depth},
         'voxel_grid': {'resolution': args.voxel_resolution},
-        'kdtree': {},
-        'bsp_tree': {'max_depth': 10},
         'rle_voxel': {'resolution': args.voxel_resolution},
         'quantized_points': {'bits': 16},
         'adaptive_voxel': {'base_resolution': 16, 'density_threshold': 10},
     }
+
+    # SPATIAL_INDEX_METHODS: spatial data structures (not compression - often larger than raw)
+    SPATIAL_INDEX_METHODS = {
+        'octree': {'max_depth': args.octree_depth},
+        'binary_octree': {'max_depth': args.octree_depth},
+        'kdtree': {},
+        'bsp_tree': {'max_depth': 10},
+    }
+
+    # Combine all methods for processing
+    methods_config = {}
+    methods_config.update(COMPRESSION_METHODS)
+    methods_config.update(SPATIAL_INDEX_METHODS)
 
     # Filter methods if specified
     if args.methods != 'all':
