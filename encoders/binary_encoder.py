@@ -93,15 +93,9 @@ def binary_encoder_torch(
     if verbose:
         print(f"Input Min_Bound: {min_bound}, Max_Bound: {max_bound}")
 
-
-
-    grid_extent = (max_bound - min_bound) * voxel_size   # scale the overall bounding box
-    voxel_size_xyz = grid_extent / slices    
-
     # Shift grid center around original center
     voxel_edge_lengths = (max_bound - min_bound) / slices
     coords = torch.linspace(0, slices, steps=slices + 1, device=device)
-    voxel_edge_lengths = (max_bound - min_bound) / slices
     gz, gy, gx = torch.meshgrid(coords, coords, coords, indexing="ij")
     centers = torch.stack([gx, gy, gz], dim=-1)
     centers_flat = centers.reshape(-1, 3) * voxel_edge_lengths + min_bound
