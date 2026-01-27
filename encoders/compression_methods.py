@@ -419,6 +419,62 @@ def compress_voxel_grid(points, min_bound, max_bound, resolution=32):
 
 
 # ============================================================================
+# Method 4b: Voxelization with SC Encoding (fair comparison to binary_encoder)
+# ============================================================================
+
+def compress_voxel_grid_sc(points, min_bound, max_bound, resolution=32):
+    """
+    Compress points using dense voxel grid WITH SC encoding.
+    This provides a fair comparison against binary_encoder methods which
+    also apply SC encoding on top of a voxel grid.
+
+    Args:
+        points: (N, 3) array of points
+        min_bound: (3,) minimum bounds
+        max_bound: (3,) maximum bounds
+        resolution: voxel grid resolution
+
+    Returns:
+        dict with compressed data and metadata
+    """
+    # Create voxel grid (same as voxel_grid)
+    grid_size = resolution + 1
+    grid = np.zeros((grid_size, grid_size, grid_size), dtype=bool)
+
+    size = max_bound - min_bound
+    voxel_size = size / resolution
+
+    indices = ((points - min_bound) / voxel_size).astype(int)
+    indices = np.clip(indices, 0, resolution)
+
+    for idx in indices:
+        grid[idx[0], idx[1], idx[2]] = True
+
+    flat_grid = grid.flatten()
+    grid_bits = bitarray(flat_grid.tolist())
+
+    # Encode bounds as bitarray header (same as binary_encoder's sc_encoder)
+    min_binary, max_binary = encode_bounds(min_bound, max_bound)
+    header = bitarray()
+    for val in min_binary:
+        header.extend(bitarray(val))
+    for val in max_binary:
+        header.extend(bitarray(val))
+
+    # Combine header + grid and apply SC encoding
+    full_bits = header + grid_bits
+    encoded = sc_encode(full_bits)
+
+    return {
+        'encoded': encoded,
+        'resolution': resolution,
+        'num_points': len(points),
+        'num_occupied': int(np.sum(flat_grid)),
+        'method': 'voxel_grid_sc'
+    }
+
+
+# ============================================================================
 # Method 5: K-D Tree
 # ============================================================================
 
@@ -801,6 +857,7 @@ COMPRESSION_METHODS = {
     'binary_octree': compress_binary_octree,
     'binary_octree_sc': compress_binary_octree_sc,
     'voxel_grid': compress_voxel_grid,
+    'voxel_grid_sc': compress_voxel_grid_sc,
     'kdtree': compress_kdtree,
     'bsp_tree': compress_bsp_tree,
     'rle_voxel': compress_rle_voxel,

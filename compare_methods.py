@@ -192,6 +192,45 @@ def decompress_to_points(compressed_data):
                 return None
             return np.array(leaf_points)
 
+        elif method == 'voxel_grid_sc':
+            # Decompress voxel grid with SC encoding
+            from bitarray.util import sc_decode
+            from encoders.binary_encoder import binary32_to_float
+
+            encoded = compressed_data['encoded']
+            resolution = compressed_data['resolution']
+
+            decoded_bits = sc_decode(encoded)
+
+            # Extract bounds header (6 x 32-bit floats = 192 bits)
+            idx = 0
+            min_bound_vals = []
+            max_bound_vals = []
+            for i in range(3):
+                bits_str = decoded_bits[idx:idx + 32].to01()
+                min_bound_vals.append(binary32_to_float(bits_str))
+                idx += 32
+            for i in range(3):
+                bits_str = decoded_bits[idx:idx + 32].to01()
+                max_bound_vals.append(binary32_to_float(bits_str))
+                idx += 32
+
+            min_bound = np.array(min_bound_vals)
+            max_bound = np.array(max_bound_vals)
+
+            # Remaining bits are the voxel grid
+            grid_bits = decoded_bits[idx:]
+            grid_array = np.array(grid_bits.tolist(), dtype=bool).reshape(
+                resolution + 1, resolution + 1, resolution + 1
+            )
+
+            size = max_bound - min_bound
+            voxel_size = size / resolution
+            occupied_indices = np.argwhere(grid_array)
+            points = min_bound + (occupied_indices + 0.5) * voxel_size
+
+            return points
+
         elif method == 'voxel_grid':
             # Decompress voxel grid
             from encoders.compression_methods import decode_bounds

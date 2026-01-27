@@ -406,6 +406,7 @@ def main():
         'binary_encoder_approx': {'slices': args.slices},
         'binary_octree_sc': {'max_depth': args.octree_depth},
         'voxel_grid': {'resolution': args.voxel_resolution},
+        'voxel_grid_sc': {'resolution': args.voxel_resolution},
         'rle_voxel': {'resolution': args.voxel_resolution},
         'quantized_points': {'bits': 16},
         'adaptive_voxel': {'base_resolution': 16, 'density_threshold': 10},
