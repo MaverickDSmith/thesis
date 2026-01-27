@@ -1,0 +1,56 @@
+# Quick Test Configuration
+# For rapid testing and debugging
+
+_base_: "base.yaml"
+
+experiment:
+  name: "quick_test"
+  description: "Quick test run for debugging - 5 epochs, small batch"
+  tags: ["test", "debug"]
+
+seed: 42
+
+model:
+  type: "3d" 
+  architecture:
+    dropout: 0.3
+
+data:
+  dataloader:
+    batch_size: 8  # Small batch for quick iteration
+    num_workers: 4  
+    persistent_workers: true
+    pin_memory: true
+    prefetch_factor: 1
+
+training:
+  max_epochs: 5  # Quick test
+
+  optimizer:
+    learning_rate: 0.001
+
+  lr_scheduler:
+    type: "cosine"
+    cosine:
+      T_max: 5
+
+  early_stopping:
+    enabled: false  # Disable for quick tests
+
+  checkpoint:
+    save_top_k: 1  # Save less checkpoints
+
+logging:
+  log_every_n_steps: 10
+  embeddings:
+    enabled: true
+    log_every_n_epochs: 2
+    num_samples: "all" # Number, or "all".
+
+system:
+  devices: 1
+  precision: "32"
+  # Uncomment for debugging specific issues
+  # fast_dev_run: true  # Run 1 batch only
+  # limit_train_batches: 0.1  # Use 10% of data
+  # limit_val_batches: 0.1

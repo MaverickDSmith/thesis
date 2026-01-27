@@ -1,0 +1,42 @@
+# Hybrid 3D + MLP Configuration
+# Balanced approach between 3D processing and efficiency
+
+_base_: "base.yaml"
+
+experiment:
+  name: "voxelnet_hybrid"
+  description: "Hybrid model - lightweight 3D conv + MLP classifier"
+  tags: ["hybrid", "balanced"]
+
+model:
+  type: "hybrid"
+  architecture:
+    dropout: 0.5
+    hybrid:
+      conv_channels: [16, 32, 64]
+      mlp_hidden: [1024, 512]
+      use_residual: false
+
+data:
+  dataloader:
+    batch_size: 24  # Medium batch size
+    num_workers: 4
+    persistent_workers: true
+    pin_memory: true
+    prefetch_factor: 2
+
+training:
+  optimizer:
+    learning_rate: 0.001
+    weight_decay: 0.0001
+
+  lr_scheduler:
+    type: "cosine"
+    cosine:
+      T_max: 100
+      eta_min: 0.000001
+
+  max_epochs: 100
+
+system:
+  precision: "32"

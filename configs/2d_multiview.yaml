@@ -1,0 +1,42 @@
+# 2D Multi-View CNN Configuration
+# Optimized for memory efficiency using multi-view projection
+
+_base_: "base.yaml"
+
+experiment:
+  name: "voxelnet_2d_multiview"
+  description: "2D Multi-View CNN - projects 3D to 6 orthogonal views"
+  tags: ["2d_cnn", "multiview", "memory_efficient"]
+
+model:
+  type: "2d"
+  architecture:
+    dropout: 0.5
+    2d:
+      num_views: 6
+      view_channels: [32, 64, 128, 256]
+      fusion_type: "concat"
+
+data:
+  dataloader:
+    batch_size: 32  # Can use larger batch size due to lower memory usage
+    num_workers: 4
+    persistent_workers: true
+    pin_memory: true
+    prefetch_factor: 2
+
+training:
+  optimizer:
+    learning_rate: 0.001
+    weight_decay: 0.0001
+
+  lr_scheduler:
+    type: "cosine"
+    cosine:
+      T_max: 100
+      eta_min: 0.000001
+
+  max_epochs: 100
+
+system:
+  precision: "32"

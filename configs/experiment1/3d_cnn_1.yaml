@@ -1,0 +1,44 @@
+# 3D CNN Configuration
+# Optimized for full 3D voxel processing
+
+# Inherit from base config (override specific values)
+_base_: "base.yaml"
+
+experiment:
+  name: "voxelnet_3d_cnn"
+  description: "3D CNN model for voxel classification - full 3D processing"
+  tags: ["3d_cnn", "baseline"]
+
+model:
+  type: "3d"
+  architecture:
+    dropout: 0.5
+    3d:
+      channels: [32, 64, 128, 256]
+      use_batch_norm: true
+      activation: "relu"
+      pool_type: "max"
+      final_pool: "adaptive_avg"
+
+data:
+  dataloader:
+    batch_size: 32  
+    persistent_workers: true
+    pin_memory: true
+    prefetch_factor: 2
+
+training:
+  optimizer:
+    learning_rate: 0.001
+    weight_decay: 0.0001
+
+  lr_scheduler:
+    type: "cosine"
+    cosine:
+      T_max: 100
+      eta_min: 0.000001
+
+  max_epochs: 100
+
+system:
+  precision: "32"  # Use 16 or bf16 for faster training if GPU supports it

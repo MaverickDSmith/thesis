@@ -1,0 +1,192 @@
+# Base Configuration for Voxel Classification Experiments
+# This file contains all parameters needed for reproducible experiments
+
+# Experiment Metadata
+experiment:
+  name: "voxelnet_base"
+  version: null  # Auto-generated if null
+  description: "Base configuration for ModelNet40 voxel classification"
+  tags: []  # List of tags for organization
+  notes: ""  # Additional notes about this experiment
+
+# Random Seed for Reproducibility
+seed: 42
+
+# Data Configuration
+data:
+  # Paths
+  data_dir: "data/VoxelizedModelNet40"
+  raw_data_dir: "data/ModelNet40"  # For on-the-fly loading
+
+  # Dataset Parameters
+  num_classes: 40
+  slices: 32  # Voxel grid resolution (32 -> 33^3 grid)
+
+  # Data Loading
+  on_the_fly: false  # If true, voxelize during training (slower)
+
+  # DataLoader Settings
+  dataloader:
+    batch_size: 32
+    num_workers: 4
+    persistent_workers: true  # Keep workers alive between epochs
+    pin_memory: true  # Faster GPU transfer
+    prefetch_factor: 2  # Number of batches to prefetch per worker
+    drop_last: false  # Drop incomplete batches
+    shuffle_train: true
+    shuffle_val: false
+    shuffle_test: false
+
+# Model Configuration
+model:
+  type: "3d"  # Options: "3d", "2d", "hybrid"
+
+  # Model Architecture Parameters
+  architecture:
+    input_size: 33  # Derived from slices + 1
+    dropout: 0.5
+
+    # 3D CNN specific
+    3d:
+      channels: [32, 64, 128, 256]  # Channel sizes for conv blocks
+      use_batch_norm: true
+      activation: "relu"
+      pool_type: "max"  # Options: "max", "avg"
+      final_pool: "adaptive_avg"  # Global pooling type
+
+    # 2D Multi-View specific
+    2d:
+      num_views: 6
+      view_channels: [32, 64, 128, 256]
+      fusion_type: "concat"  # Options: "concat", "max", "avg"
+
+    # Hybrid specific
+    hybrid:
+      conv_channels: [16, 32, 64]
+      mlp_hidden: [1024, 512]
+      use_residual: false
+
+# Training Configuration
+training:
+  # Optimization
+  optimizer:
+    type: "adamw"  # Options: "adam", "adamw", "sgd"
+    learning_rate: 0.001
+    weight_decay: 0.0001
+    betas: [0.9, 0.999]  # For Adam/AdamW
+    momentum: 0.9  # For SGD
+
+  # Learning Rate Scheduler
+  lr_scheduler:
+    type: "cosine"  # Options: "cosine", "step", "reduce_on_plateau", "none"
+    warmup_epochs: 0
+
+    # Cosine specific
+    cosine:
+      T_max: 100
+      eta_min: 0.000001
+
+    # Step specific
+    step:
+      step_size: 30
+      gamma: 0.1
+
+    # ReduceLROnPlateau specific
+    plateau:
+      mode: "max"
+      factor: 0.5
+      patience: 10
+      min_lr: 0.000001
+
+  # Training Loop
+  max_epochs: 100
+  gradient_clip_val: 1.0  # Gradient clipping (0 to disable)
+  accumulate_grad_batches: 1  # Gradient accumulation
+
+  # Validation
+  val_check_interval: 1.0  # Fraction of epoch between val checks
+  check_val_every_n_epoch: 1
+
+  # Early Stopping
+  early_stopping:
+    enabled: true
+    monitor: "val/acc"
+    mode: "max"
+    patience: 15
+    min_delta: 0.0001
+
+  # Model Checkpointing
+  checkpoint:
+    monitor: "val/acc"
+    mode: "max"
+    save_top_k: 3
+    save_last: true
+    filename: "epoch={epoch:02d}-val_acc={val/acc:.4f}"
+    auto_insert_metric_name: false
+
+# System Configuration
+system:
+  # Hardware
+  accelerator: "gpu"  # Options: "gpu", "cpu", "tpu"
+  devices: 1  # Number of devices to use
+
+  # Precision
+  precision: "32"  # Options: "16", "32", "bf16"
+
+  # Performance
+  benchmark: true  # Enable cudnn benchmarking
+  deterministic: false  # Set to true for full reproducibility (slower)
+
+  # Debugging
+  fast_dev_run: false  # Run 1 batch of train/val/test for debugging
+  overfit_batches: 0  # Overfit on N batches for debugging
+  limit_train_batches: 1.0  # Fraction of training data to use
+  limit_val_batches: 1.0  # Fraction of validation data to use
+  limit_test_batches: 1.0  # Fraction of test data to use
+
+# Logging Configuration
+logging:
+  # TensorBoard
+  log_dir: "logs"
+  log_every_n_steps: 50
+
+  # Embedding Visualization
+  # Final embeddings are ALWAYS logged at end of training (max_epochs or early stop)
+  embeddings:
+    enabled: true
+    num_samples: "all"  # Number of samples to use, or "all" for entire validation set
+    tag_name: null  # Custom tag name (null = use experiment name automatically)
+    log_intermediate: false  # If true, also log embeddings during training
+    log_every_n_epochs: 10  # How often to log intermediate embeddings (if enabled) 
+
+  # Additional Logging
+  log_model_summary: true
+  log_grad_norm: false
+  log_learning_rate: true
+
+  # Resource Monitoring
+  resource_monitoring:
+    enabled: true  # Enable resource usage tracking
+    log_every_n_steps: 50  # How often to log resources (uses log_every_n_steps if not specified)
+    log_gpu_memory: true  # Track GPU memory allocation and utilization
+    log_cpu_memory: true  # Track CPU and RAM usage
+    log_throughput: true  # Track batch processing time and samples/sec
+    log_epoch_summary: true  # Log epoch-level resource summaries
+    print_system_info: true  # Print system info at training start
+
+# Data Augmentation (for future use)
+augmentation:
+  enabled: false
+  random_rotation: false
+  random_scale: false
+  random_jitter: false
+  voxel_dropout: 0.0
+
+# Reproducibility Notes
+# To ensure reproducible results:
+# 1. Set seed to a fixed value (e.g., 42)
+# 2. Set system.deterministic to true (may be slower)
+# 3. Set system.benchmark to false for full determinism
+# 4. Use the same hardware configuration
+# 5. Use the same software versions (see requirements.txt)
+# 6. Disable num_workers or use deterministic worker seeding

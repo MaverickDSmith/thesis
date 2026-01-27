@@ -1,0 +1,24 @@
+# Core dependencies
+--extra-index-url https://download.pytorch.org/whl/cu130
+torch>=2.0.0
+torchvision>=0.15.0
+lightning>=2.0.0
+torchmetrics>=1.0.0
+
+# 3D processing
+open3d>=0.17.0
+
+# Data processing
+numpy>=1.24.0
+bitarray>=2.8.0
+PyYAML>=6.0
+
+# Visualization and logging
+tensorboard>=2.13.0
+matplotlib>=3.7.0
+
+# Utilities
+tqdm>=4.65.0
+
+# Resource monitoring
+psutil>=5.9.0  # CPU and memory monitoring
