@@ -693,18 +693,22 @@ def compress_quantized_points(points, min_bound, max_bound, bits=16):
     size = max_bound - min_bound
     normalized = (points - min_bound) / size
 
-    # Quantize to integer range
+    # Quantize to integer range using appropriately-sized numpy dtype
+    # (pickle handles numpy arrays efficiently vs Python int lists)
     max_val = (2 ** bits) - 1
-    quantized = (normalized * max_val).astype(np.int32)
+    if bits <= 8:
+        dtype = np.uint8
+    elif bits <= 16:
+        dtype = np.int16
+    else:
+        dtype = np.int32
+    quantized = (normalized * max_val).astype(dtype)
     quantized = np.clip(quantized, 0, max_val)
-
-    # Store as packed integers
-    quantized_list = quantized.flatten().tolist()
 
     min_binary, max_binary = encode_bounds(min_bound, max_bound)
 
     return {
-        'quantized_points': quantized_list,
+        'quantized_points': quantized,  # numpy array, not Python list
         'min_bound': min_binary,
         'max_bound': max_binary,
         'bits': bits,
