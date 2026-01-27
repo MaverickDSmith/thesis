@@ -208,12 +208,12 @@ def decompress_to_points(compressed_data):
                 resolution + 1, resolution + 1, resolution + 1
             )
 
-            # Extract occupied voxel centers
+            # Extract occupied voxel centers (add 0.5 to get center, not corner)
             size = max_bound - min_bound
             voxel_size = size / resolution
 
             occupied_indices = np.argwhere(grid_array)
-            points = min_bound + occupied_indices * voxel_size
+            points = min_bound + (occupied_indices + 0.5) * voxel_size
 
             return points
 
@@ -255,12 +255,12 @@ def decompress_to_points(compressed_data):
                 resolution + 1, resolution + 1, resolution + 1
             )
 
-            # Extract occupied voxel centers
+            # Extract occupied voxel centers (add 0.5 to get center, not corner)
             size = max_bound - min_bound
             voxel_size = size / resolution
 
             occupied_indices = np.argwhere(grid_array)
-            points = min_bound + occupied_indices * voxel_size
+            points = min_bound + (occupied_indices + 0.5) * voxel_size
 
             return points
 

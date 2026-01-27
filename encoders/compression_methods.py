@@ -864,7 +864,7 @@ def decompress_to_points(compressed_data):
             voxel_size = size / resolution
 
             occupied_indices = np.argwhere(grid_array)
-            points = min_bound + occupied_indices * voxel_size
+            points = min_bound + (occupied_indices + 0.5) * voxel_size
 
             return points
 
@@ -907,7 +907,7 @@ def decompress_to_points(compressed_data):
             voxel_size = size / resolution
 
             occupied_indices = np.argwhere(grid_array)
-            points = min_bound + occupied_indices * voxel_size
+            points = min_bound + (occupied_indices + 0.5) * voxel_size
 
             return points
 
