@@ -276,11 +276,14 @@ def decompress_to_points(compressed_data):
 def load_original_points(mesh_file, num_points=2048):
     """
     Load and sample original mesh for ground truth comparison.
+    Uses a fixed random seed for reproducibility.
     """
     import open3d as o3d
     from utils.utils import normalize
 
     try:
+        np.random.seed(42)
+
         mesh = o3d.io.read_triangle_mesh(mesh_file)
         if mesh.triangles is None or len(mesh.triangles) == 0:
             return None
@@ -373,38 +376,57 @@ def analyze_method(method_name, base_dir, original_dir, num_points=2048):
                 if split == 'test' and class_stats[split]['num_files'] <= 20:
                     # Load compressed data
                     with open(pkl_path, 'rb') as f:
-                        compressed_data = pickle.load(f)
+                        loaded_data = pickle.load(f)
 
-                    # Try to decompress
-                    if 'data' in compressed_data:
-                        compressed_data = compressed_data['data']
+                    # Support both new format (with saved original_points) and
+                    # legacy format (compressed data directly or wrapped in 'data')
+                    original_points_saved = None
+                    if isinstance(loaded_data, dict) and 'compressed' in loaded_data:
+                        # New format: {'compressed': ..., 'original_points': ...}
+                        compressed_data = loaded_data['compressed']
+                        original_points_saved = loaded_data.get('original_points')
+                    elif isinstance(loaded_data, dict) and 'data' in loaded_data:
+                        # Legacy format: {'data': ..., 'time': ...}
+                        compressed_data = loaded_data['data']
+                    else:
+                        # Oldest format: raw compressed dict
+                        compressed_data = loaded_data
 
                     reconstructed = decompress_to_points(compressed_data)
 
                     if reconstructed is not None:
-                        # Load original mesh
-                        original_file = pkl_file.replace('.pkl', '.off')
-                        original_path = os.path.join(
-                            original_dir, class_name, split, original_file
-                        )
+                        # Use saved original points if available (reproducible),
+                        # otherwise fall back to re-sampling the mesh with fixed seed
+                        if original_points_saved is not None:
+                            original_points = original_points_saved
+                        else:
+                            original_file = pkl_file.replace('.pkl', '.off')
+                            original_path = os.path.join(
+                                original_dir, class_name, split, original_file
+                            )
 
-                        if os.path.exists(original_path):
-                            original_points = load_original_points(original_path, num_points)
+                            if os.path.exists(original_path):
+                                original_points = load_original_points(
+                                    original_path, num_points
+                                )
+                            else:
+                                original_points = None
 
-                            if original_points is not None and len(reconstructed) > 0:
-                                # Sample if too many points
-                                if len(reconstructed) > num_points:
-                                    indices = np.random.choice(
-                                        len(reconstructed), num_points, replace=False
-                                    )
-                                    reconstructed = reconstructed[indices]
+                        if original_points is not None and len(reconstructed) > 0:
+                            # Sample if too many points (use fixed seed)
+                            if len(reconstructed) > num_points:
+                                np.random.seed(42)
+                                indices = np.random.choice(
+                                    len(reconstructed), num_points, replace=False
+                                )
+                                reconstructed = reconstructed[indices]
 
-                                # Compute distances
-                                cd = compute_chamfer_distance(original_points, reconstructed)
-                                hd = compute_hausdorff_distance(original_points, reconstructed)
+                            # Compute distances
+                            cd = compute_chamfer_distance(original_points, reconstructed)
+                            hd = compute_hausdorff_distance(original_points, reconstructed)
 
-                                chamfer_distances.append(cd)
-                                hausdorff_distances.append(hd)
+                            chamfer_distances.append(cd)
+                            hausdorff_distances.append(hd)
 
         results['classes'][class_name] = class_stats
 

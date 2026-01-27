@@ -118,13 +118,16 @@ def compress_mesh_all_methods(
         device: 'cpu' or 'cuda'
 
     Returns:
-        dict mapping method names to compressed data and timing info
+        tuple: (results_dict, sampled_points) where results_dict maps method
+        names to compressed data and timing info, and sampled_points is the
+        normalized point cloud used as input (for reproducible accuracy evaluation).
+        Returns (None, None) if sampling fails.
     """
     # Sample and normalize
     points, min_bound, max_bound = sample_and_normalize_mesh(mesh_file, num_points)
 
     if points is None:
-        return None
+        return None, None
 
     results = {}
 
@@ -163,7 +166,7 @@ def compress_mesh_all_methods(
                 'time': 0
             }
 
-    return results
+    return results, points
 
 
 def process_class_split(
@@ -216,7 +219,7 @@ def process_class_split(
             pbar.set_description(f"{split}/{class_name[:12]:<12} {display_name:<20}")
 
             # Compress with all methods
-            results = compress_mesh_all_methods(
+            results, sampled_points = compress_mesh_all_methods(
                 mesh_path, num_points, methods_config, device
             )
 
@@ -236,7 +239,8 @@ def process_class_split(
                 )
                 os.makedirs(output_dir, exist_ok=True)
 
-                # Save compressed data
+                # Save compressed data with original sampled points for
+                # reproducible accuracy evaluation
                 output_file = os.path.join(
                     output_dir,
                     mesh_file.replace('.obj', '.pkl')
@@ -244,8 +248,13 @@ def process_class_split(
                             .replace('.ply', '.pkl')
                 )
 
+                save_data = {
+                    'compressed': result['data'],
+                    'original_points': sampled_points,
+                }
+
                 with open(output_file, 'wb') as f:
-                    pickle.dump(result['data'], f)
+                    pickle.dump(save_data, f)
 
                 # Update statistics
                 file_size = os.path.getsize(output_file)
