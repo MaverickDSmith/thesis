@@ -97,7 +97,7 @@ def decompress_to_points(compressed_data):
     try:
         if 'binary_encoder' in method:
             # Decompress binary encoder format
-            from encoders.binary_encoder import sc_decoder, binary_decoder
+            from encoders.binary_encoder import sc_decoder
 
             encoded = compressed_data['encoded']
             slices = compressed_data['slices']
@@ -105,11 +105,92 @@ def decompress_to_points(compressed_data):
             decoded_bitarr, min_bound, max_bound = sc_decoder(encoded)
             size = max_bound - min_bound
 
-            # Convert bitarray to numpy
-            grid_bits = np.array(decoded_bitarr.tolist())
-            points = binary_decoder(decoded_bitarr, slices, size, min_bound)
+            # Convert bitarray to numpy 3D grid and extract occupied voxel centers
+            grid_np = np.array(decoded_bitarr.tolist(), dtype=bool)
+            grid_3d = grid_np.reshape(slices + 1, slices + 1, slices + 1)
+
+            voxel_size = size / slices
+            occupied_indices = np.argwhere(grid_3d)
+            if len(occupied_indices) == 0:
+                return None
+            points = min_bound + (occupied_indices + 0.5) * voxel_size
 
             return points
+
+        elif method == 'binary_octree_sc':
+            # Decompress binary octree with SC encoding
+            from bitarray.util import sc_decode
+            from encoders.compression_methods import decode_bounds
+
+            encoded = compressed_data['encoded']
+            decoded_bits = sc_decode(encoded)
+
+            # Extract bounds (6 x 32-bit floats = 192 bits)
+            idx = 0
+            min_bound_vals = []
+            max_bound_vals = []
+            for i in range(3):
+                bits_str = decoded_bits[idx:idx + 32].to01()
+                from encoders.binary_encoder import binary32_to_float
+                min_bound_vals.append(binary32_to_float(bits_str))
+                idx += 32
+            for i in range(3):
+                bits_str = decoded_bits[idx:idx + 32].to01()
+                max_bound_vals.append(binary32_to_float(bits_str))
+                idx += 32
+
+            min_bound = np.array(min_bound_vals)
+            max_bound = np.array(max_bound_vals)
+
+            # Reconstruct occupancy from binary octree bitstream
+            octree_bits = decoded_bits[idx:]
+            max_depth = compressed_data.get('max_depth', 8)
+            size = np.max(max_bound - min_bound)
+            center = (min_bound + max_bound) / 2
+
+            # Recursively decode octree bitstream to collect occupied leaf centers
+            def decode_octree_node(bits, pos, center, node_size, depth):
+                """Decode a node from the bitstream, returning (points_list, new_pos)."""
+                if pos + 2 > len(bits):
+                    return [], pos
+                is_occupied = bits[pos]
+                is_leaf = bits[pos + 1]
+                pos += 2
+
+                if not is_occupied:
+                    return [], pos
+
+                if is_leaf:
+                    # Leaf occupied node - return center as a point
+                    return [center.copy()], pos
+
+                # Internal node - process 8 children
+                points_list = []
+                half = node_size / 2
+                quarter = node_size / 4
+                offsets = [
+                    np.array([-quarter, -quarter, -quarter]),
+                    np.array([quarter, -quarter, -quarter]),
+                    np.array([-quarter, quarter, -quarter]),
+                    np.array([quarter, quarter, -quarter]),
+                    np.array([-quarter, -quarter, quarter]),
+                    np.array([quarter, -quarter, quarter]),
+                    np.array([-quarter, quarter, quarter]),
+                    np.array([quarter, quarter, quarter]),
+                ]
+                for offset in offsets:
+                    child_center = center + offset
+                    child_points, pos = decode_octree_node(
+                        bits, pos, child_center, half, depth + 1
+                    )
+                    points_list.extend(child_points)
+
+                return points_list, pos
+
+            leaf_points, _ = decode_octree_node(octree_bits, 0, center, size, 0)
+            if len(leaf_points) == 0:
+                return None
+            return np.array(leaf_points)
 
         elif method == 'voxel_grid':
             # Decompress voxel grid
@@ -289,7 +370,7 @@ def analyze_method(method_name, base_dir, original_dir, num_points=2048):
                 results['summary']['total_size'] += file_size
 
                 # Compute accuracy metrics for a subset (to save time)
-                if split == 'test' and class_stats[split]['num_files'] <= 5:
+                if split == 'test' and class_stats[split]['num_files'] <= 20:
                     # Load compressed data
                     with open(pkl_path, 'rb') as f:
                         compressed_data = pickle.load(f)
