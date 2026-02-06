@@ -13,7 +13,7 @@ import sys
 
 # Add parent directory to path
 sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from encoders.binary_encoder import sc_decoder
+from encoders.binary_encoder import sc_decoder, bitarray_to_tensor
 
 
 class VoxelModelNet40Dataset(Dataset):
@@ -81,7 +81,7 @@ class VoxelModelNet40Dataset(Dataset):
     def __getitem__(self, idx):
         """
         Returns:
-            voxel_grid: torch.BoolTensor of shape (slices+1, slices+1, slices+1) or bitarray
+            voxel_grid: torch.BoolTensor of shape (slices, slices, slices) or bitarray
             label: int class index
         """
         sample = self.samples[idx]
@@ -97,20 +97,11 @@ class VoxelModelNet40Dataset(Dataset):
         decoded_bitarr, min_bound, max_bound = sc_decoder(encoded)
 
         if self.return_tensor:
-            # Convert bitarray to torch tensor
-            voxel_grid = torch.zeros((self.slices + 1) ** 3, dtype=torch.bool)
-            for i in range(len(decoded_bitarr)):
-                if decoded_bitarr[i]:
-                    voxel_grid[i] = True
-
-            # Reshape to 3D grid
-            voxel_grid = voxel_grid.reshape(self.slices + 1, self.slices + 1, self.slices + 1)
+            # Bulk convert bitarray to 3D float tensor
+            voxel_grid = bitarray_to_tensor(decoded_bitarr, self.slices)
 
             if self.transform:
                 voxel_grid = self.transform(voxel_grid)
-
-            # Convert to float for CNN processing
-            voxel_grid = voxel_grid.float()
 
             return voxel_grid, label
         else:
@@ -209,16 +200,9 @@ class OnTheFlyVoxelDataset(Dataset):
             # If voxelization fails, return empty grid
             voxel_grid = torch.zeros(self.slices + 1, self.slices + 1, self.slices + 1)
         else:
-            # Decode
+            # Decode and bulk convert bitarray to 3D float tensor
             decoded_bitarr, _, _ = sc_decoder(encoded)
-
-            # Convert to tensor
-            voxel_grid = torch.zeros((self.slices + 1) ** 3, dtype=torch.bool)
-            for i in range(len(decoded_bitarr)):
-                if decoded_bitarr[i]:
-                    voxel_grid[i] = True
-
-            voxel_grid = voxel_grid.reshape(self.slices + 1, self.slices + 1, self.slices + 1)
+            voxel_grid = bitarray_to_tensor(decoded_bitarr, self.slices)
 
         if self.transform:
             voxel_grid = self.transform(voxel_grid)

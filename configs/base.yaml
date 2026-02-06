@@ -20,7 +20,7 @@ data:
 
   # Dataset Parameters
   num_classes: 40
-  slices: 32  # Voxel grid resolution (32 -> 33^3 grid)
+  slices: 32  # Voxel grid resolution (32 voxels per axis = 32^3 grid)
 
   # Data Loading
   on_the_fly: false  # If true, voxelize during training (slower)
@@ -43,7 +43,7 @@ model:
 
   # Model Architecture Parameters
   architecture:
-    input_size: 33  # Derived from slices + 1
+    input_size: 32  # Same as slices (32 voxels per axis)
     dropout: 0.5
 
     # 3D CNN specific

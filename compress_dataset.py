@@ -35,7 +35,7 @@ sys.path.append(os.path.dirname(os.path.abspath(__file__)))
 
 from utils.utils import normalize
 from encoders.binary_encoder import binary_encoder_torch, sc_encoder
-from encoders.compression_methods import COMPRESSION_METHODS
+from encoders.compression_methods import COMPRESSION_METHODS, METHOD_CATEGORIES
 
 
 def sample_and_normalize_mesh(mesh_file, num_points):
@@ -330,10 +330,12 @@ def process_dataset(
         # Save metadata for each method
         for method_name in methods_config.keys():
             method_dir = os.path.join(output_base_dir, method_name)
+            os.makedirs(method_dir, exist_ok=True)  # Ensure method directory exists
             metadata = {
                 'classes': classes,
                 'num_samples': split_log['summary'][method_name]['total_files'],
                 'method': method_name,
+                'category': METHOD_CATEGORIES.get(method_name, 'unknown'),
                 'num_points': num_points,
                 'config': methods_config[method_name]
             }
@@ -344,13 +346,16 @@ def process_dataset(
 
         # Print summary for this split
         print(f"\n{split.upper()} Split Summary:")
-        print("-" * 70)
+        print("-" * 80)
+        print(f"{'Method':<25} {'Category':<8} {'Files':>6} {'Time':>8} {'Per File':>9} {'Size':>10}")
+        print("-" * 80)
         for method, summary in split_log['summary'].items():
             avg_time = summary['total_time'] / max(summary['total_files'], 1)
             avg_size = summary['total_size'] / max(summary['total_files'], 1)
-            print(f"{method:25s}: {summary['total_files']:5d} files, "
-                  f"{summary['total_time']:7.1f}s total, {avg_time:6.3f}s/file, "
-                  f"{avg_size/1024:7.2f} KB/file")
+            category = METHOD_CATEGORIES.get(method, '?')
+            print(f"{method:<25} {category:<8} {summary['total_files']:>6} "
+                  f"{summary['total_time']:>7.1f}s {avg_time:>8.3f}s "
+                  f"{avg_size/1024:>9.2f} KB")
 
     # Save comprehensive log
     log_file = os.path.join(output_base_dir, 'compression_log.json')
@@ -383,8 +388,8 @@ def main():
                         help='Methods to use (default: all)')
     parser.add_argument('--slices', type=int, default=32,
                         help='Voxel resolution for binary_encoder methods')
-    parser.add_argument('--octree_depth', type=int, default=8,
-                        help='Maximum depth for octree methods')
+    parser.add_argument('--octree_depth', type=int, default=5,
+                        help='Maximum depth for octree methods (default 5 gives 2^5=32 resolution)')
     parser.add_argument('--voxel_resolution', type=int, default=32,
                         help='Resolution for voxel-based methods')
 
@@ -396,16 +401,16 @@ def main():
         'binary_encoder_distance': {'slices': args.slices},
         'binary_encoder_approx': {'slices': args.slices},
 
-        # New compression methods
-        'octree': {'max_depth': args.octree_depth},
-        'binary_octree': {'max_depth': args.octree_depth},
+        # Efficient SC-encoded compression methods
+        'octree_sc': {'max_depth': args.octree_depth, 'bits_per_coord': 8},
         'binary_octree_sc': {'max_depth': args.octree_depth},
         'voxel_grid': {'resolution': args.voxel_resolution},
-        'kdtree': {},
-        'bsp_tree': {'max_depth': 10},
+        # Note: kdtree_sc removed - it's just quantized points in KD-tree traversal order,
+        # essentially the same as quantized_points. Use quantized_points instead.
         'rle_voxel': {'resolution': args.voxel_resolution},
         'quantized_points': {'bits': 16},
-        'adaptive_voxel': {'base_resolution': 16, 'density_threshold': 10},
+        # base_resolution=8 * sub_resolution=4 = 32 effective max resolution
+        'adaptive_voxel_sc': {'base_resolution': 8, 'sub_resolution': 4, 'density_threshold': 5},
     }
 
     # Filter methods if specified

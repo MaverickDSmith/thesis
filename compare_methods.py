@@ -4,13 +4,25 @@ Compare compression methods for ModelNet40 dataset.
 This script analyzes compressed data from compress_dataset.py and computes:
 - Speed metrics (per-class and total)
 - File size metrics (per-class, per-file, total)
-- Accuracy metrics (Modified Hausdorff Distance, Chamfer Distance)
+- Accuracy metrics (F-Score, Volumetric IoU, Chamfer Distance, Hausdorff Distance)
 - Compression ratios
+
+The comparison framework is designed to evaluate voxel-based methods (like binary_encoder)
+against point-based methods (like quantized_points) to show where each sits on the
+fidelity vs compression tradeoff curve.
+
+Method Types:
+- VOXEL-BASED: binary_encoder_*, voxel_grid, rle_voxel, *octree*
+  - Higher compression, lossy (points snap to voxel centers)
+  - F-Score depends on voxel resolution
+- POINT-BASED: quantized_points
+  - Lower compression, preserves individual point locations
+  - F-Score depends on quantization bits
 
 Outputs:
 - comparison_results.json: Detailed metrics
-- comparison_summary.txt: Human-readable summary
-- figures/: Visualization plots
+- comparison_summary.txt: Human-readable summary with cost-benefit analysis
+- figures/: Visualization plots including Pareto frontier
 """
 
 import os
@@ -30,6 +42,40 @@ warnings.filterwarnings('ignore')
 
 # Add parent directory to path
 sys.path.append(os.path.dirname(os.path.abspath(__file__)))
+
+from encoders.compression_methods import METHOD_CATEGORIES
+
+
+def get_fscore_threshold(method_name, compressed_data, default_slices=32):
+    """
+    Compute the appropriate F-Score threshold for fair comparison across all methods.
+
+    For fair comparison, we use a CONSISTENT evaluation threshold based on the
+    standard evaluation resolution (default_slices), not the encoding precision.
+    This ensures all methods are judged by the same spatial tolerance standard.
+
+    The threshold = 1.0 / evaluation_resolution represents one voxel width at
+    the evaluation resolution. A point is considered "matched" if it falls within
+    this distance of a reference point.
+
+    Note: Previously, point-preserving methods used thresholds based on their
+    quantization precision (e.g., 1/(2^16-1) for 16-bit), which was ~2000x stricter
+    than voxel methods and resulted in near-zero F-Scores despite good Chamfer
+    distances. Using a consistent threshold fixes this unfair comparison.
+
+    Args:
+        method_name: Name of the compression method
+        compressed_data: The compressed data dict (to extract resolution info)
+        default_slices: Default evaluation resolution (used for all methods)
+
+    Returns:
+        float: F-Score threshold for this method
+    """
+    # Use consistent evaluation threshold for fair comparison across ALL methods.
+    # The threshold is based on the evaluation resolution, not encoding precision.
+    # This is the standard approach in point cloud comparison literature.
+    evaluation_resolution = default_slices
+    return 1.0 / evaluation_resolution
 
 
 def compute_chamfer_distance(points1, points2):
@@ -76,6 +122,115 @@ def compute_hausdorff_distance(points1, points2):
     return mhd
 
 
+def compute_fscore(original, reconstructed, threshold):
+    """
+    Compute F-Score between two point clouds.
+
+    Args:
+        original: (N, 3) original sampled points
+        reconstructed: (M, 3) reconstructed points/voxel centers
+        threshold: distance threshold d
+
+    Returns:
+        dict with 'precision', 'recall', 'f_score'
+
+    Where:
+        Precision = % of reconstructed points within d of an original point
+        Recall = % of original points within d of a reconstructed point
+        F-Score = 2 * (Precision * Recall) / (Precision + Recall)
+    """
+    if len(original) == 0 or len(reconstructed) == 0:
+        return {'precision': 0.0, 'recall': 0.0, 'f_score': 0.0}
+
+    # Compute minimum distances from reconstructed to original (for precision)
+    # For each reconstructed point, find distance to nearest original point
+    precision_count = 0
+    for r_point in reconstructed:
+        dists = np.linalg.norm(original - r_point, axis=1)
+        if np.min(dists) <= threshold:
+            precision_count += 1
+    precision = precision_count / len(reconstructed)
+
+    # Compute minimum distances from original to reconstructed (for recall)
+    # For each original point, find distance to nearest reconstructed point
+    recall_count = 0
+    for o_point in original:
+        dists = np.linalg.norm(reconstructed - o_point, axis=1)
+        if np.min(dists) <= threshold:
+            recall_count += 1
+    recall = recall_count / len(original)
+
+    # Compute F-Score
+    if precision + recall > 0:
+        f_score = 2 * (precision * recall) / (precision + recall)
+    else:
+        f_score = 0.0
+
+    return {
+        'precision': precision,
+        'recall': recall,
+        'f_score': f_score
+    }
+
+
+def compute_volumetric_iou(original_points, reconstructed_points, resolution=32):
+    """
+    Voxelize both point clouds at given resolution and compute IoU.
+
+    Uses the same voxelization approach as the compression methods for fair comparison.
+    Default resolution=32 matches the voxel methods' resolution.
+
+    Args:
+        original_points: (N, 3) original sampled points
+        reconstructed_points: (M, 3) reconstructed points/voxel centers
+        resolution: voxel grid resolution for evaluation (default 32 to match methods)
+
+    Returns:
+        float: IoU = |A n B| / |A u B|
+    """
+    if len(original_points) == 0 or len(reconstructed_points) == 0:
+        return 0.0
+
+    # Find common bounding box with small padding to ensure all points fit
+    all_points = np.vstack([original_points, reconstructed_points])
+    min_bound = np.min(all_points, axis=0)
+    max_bound = np.max(all_points, axis=0)
+
+    # Add small padding to avoid edge cases where points land exactly on boundaries
+    size = max_bound - min_bound
+    size = np.where(size == 0, 1e-6, size)
+    padding = size * 0.001
+    min_bound = min_bound - padding
+    max_bound = max_bound + padding
+    size = max_bound - min_bound
+
+    # Voxel size for this grid
+    voxel_size = size / resolution
+
+    # Voxelize original points using floor division (same as compression methods)
+    orig_indices = ((original_points - min_bound) / voxel_size).astype(int)
+    orig_indices = np.clip(orig_indices, 0, resolution - 1)
+    orig_grid = np.zeros((resolution, resolution, resolution), dtype=bool)
+    for idx in orig_indices:
+        orig_grid[idx[0], idx[1], idx[2]] = True
+
+    # Voxelize reconstructed points
+    recon_indices = ((reconstructed_points - min_bound) / voxel_size).astype(int)
+    recon_indices = np.clip(recon_indices, 0, resolution - 1)
+    recon_grid = np.zeros((resolution, resolution, resolution), dtype=bool)
+    for idx in recon_indices:
+        recon_grid[idx[0], idx[1], idx[2]] = True
+
+    # Compute IoU
+    intersection = np.sum(orig_grid & recon_grid)
+    union = np.sum(orig_grid | recon_grid)
+
+    if union == 0:
+        return 0.0
+
+    return float(intersection) / float(union)
+
+
 def decompress_to_points(compressed_data):
     """
     Decompress various formats back to point cloud for comparison.
@@ -96,87 +251,190 @@ def decompress_to_points(compressed_data):
             decoded_bitarr, min_bound, max_bound = sc_decoder(encoded)
             size = max_bound - min_bound
 
-            # Convert bitarray to numpy
-            grid_bits = np.array(decoded_bitarr.tolist())
+            # Pass bitarray directly to binary_decoder (it expects bitarray, not numpy)
             points = binary_decoder(decoded_bitarr, slices, size, min_bound)
 
             return points
 
         elif method == 'voxel_grid':
-            # Decompress voxel grid
-            from encoders.compression_methods import decode_bounds
+            # Decompress voxel grid (SC encoded format)
+            from bitarray.util import sc_decode
+            import struct
 
-            grid = compressed_data['grid']
+            encoded = compressed_data['encoded']
             resolution = compressed_data['resolution']
-            min_bound, max_bound = decode_bounds(
-                compressed_data['min_bound'],
-                compressed_data['max_bound']
-            )
 
-            # Convert bitarray to 3D grid
-            grid_array = np.array(grid.tolist()).reshape(
-                resolution + 1, resolution + 1, resolution + 1
+            # Decode SC encoding
+            decoded = sc_decode(encoded)
+
+            # Extract bounds from header (192 bits = 6 x 32-bit floats)
+            header_bytes = decoded[:192].tobytes()
+            bounds = struct.unpack('!6f', header_bytes)
+            min_bound = np.array(bounds[:3], dtype=np.float32)
+            max_bound = np.array(bounds[3:], dtype=np.float32)
+
+            # Extract grid data (grid dimension = resolution, no +1)
+            grid_bits = decoded[192:]
+            grid_array = np.array(grid_bits.tolist()[:resolution**3]).reshape(
+                resolution, resolution, resolution
             )
 
             # Extract occupied voxel centers
             size = max_bound - min_bound
-            voxel_size = size / resolution
+            voxel_edge = size / resolution
 
             occupied_indices = np.argwhere(grid_array)
-            points = min_bound + occupied_indices * voxel_size
+            # Voxel centers at (index + 0.5) * edge
+            points = min_bound + (occupied_indices + 0.5) * voxel_edge
 
             return points
 
         elif method == 'quantized_points':
-            # Decompress quantized points
-            from encoders.compression_methods import decode_bounds
+            # Decompress quantized points (SC encoded format)
+            from bitarray.util import sc_decode
+            import struct
 
-            quantized = np.array(compressed_data['quantized_points']).reshape(-1, 3)
+            encoded = compressed_data['encoded']
             bits = compressed_data['bits']
-            min_bound, max_bound = decode_bounds(
-                compressed_data['min_bound'],
-                compressed_data['max_bound']
-            )
+
+            # Decode SC encoding
+            decoded = sc_decode(encoded)
+
+            # Extract bounds from header (192 bits)
+            header_bytes = decoded[:192].tobytes()
+            bounds = struct.unpack('!6f', header_bytes)
+            min_bound = np.array(bounds[:3], dtype=np.float32)
+            max_bound = np.array(bounds[3:], dtype=np.float32)
+
+            # Extract bits_config (8 bits) and num_points (32 bits)
+            bits_config = struct.unpack('B', decoded[192:200].tobytes())[0]
+            num_points = struct.unpack('>I', decoded[200:232].tobytes())[0]
+
+            # Extract point data
+            point_data = decoded[232:]
+            bits_per_point = 3 * bits_config
+
+            # Decode points
+            quantized = np.zeros((num_points, 3), dtype=np.uint32)
+            for i in range(num_points):
+                start = i * bits_per_point
+                for j in range(3):
+                    coord_start = start + j * bits_config
+                    coord_bits = point_data[coord_start:coord_start + bits_config]
+                    # Convert bitarray to integer
+                    coord_val = 0
+                    for bit in coord_bits:
+                        coord_val = (coord_val << 1) | bit
+                    quantized[i, j] = coord_val
 
             # Dequantize
-            max_val = (2 ** bits) - 1
+            max_val = (2 ** bits_config) - 1
             size = max_bound - min_bound
+            size = np.where(size == 0, 1.0, size)
             normalized = quantized / max_val
             points = min_bound + normalized * size
 
             return points
 
         elif method == 'rle_voxel':
-            # Decompress RLE voxel
-            from encoders.compression_methods import decode_bounds
+            # Decompress RLE voxel (SC encoded format)
+            from bitarray.util import sc_decode
+            import struct
 
-            rle = compressed_data['rle']
+            encoded = compressed_data['encoded']
             resolution = compressed_data['resolution']
-            min_bound, max_bound = decode_bounds(
-                compressed_data['min_bound'],
-                compressed_data['max_bound']
-            )
+
+            # Decode SC encoding
+            decoded = sc_decode(encoded)
+
+            # Extract bounds from header (192 bits)
+            header_bytes = decoded[:192].tobytes()
+            bounds = struct.unpack('!6f', header_bytes)
+            min_bound = np.array(bounds[:3], dtype=np.float32)
+            max_bound = np.array(bounds[3:], dtype=np.float32)
+
+            # Extract resolution (16 bits) and num_runs (32 bits)
+            res_from_header = struct.unpack('>H', decoded[192:208].tobytes())[0]
+            num_runs = struct.unpack('>I', decoded[208:240].tobytes())[0]
+
+            # Extract RLE data (each run is 17 bits: 1 bit value + 16 bits count)
+            rle_data = decoded[240:]
 
             # Decode RLE
             flat_grid = []
-            for val, count in rle:
+            for i in range(num_runs):
+                start = i * 17
+                val = rle_data[start]
+                count_bits = rle_data[start + 1:start + 17]
+                count = struct.unpack('>H', count_bits.tobytes())[0]
                 flat_grid.extend([val] * count)
-            grid_array = np.array(flat_grid).reshape(
-                resolution + 1, resolution + 1, resolution + 1
-            )
+
+            # Grid dimension = resolution (no +1)
+            expected_size = resolution ** 3
+            # Pad or trim to expected size
+            if len(flat_grid) < expected_size:
+                flat_grid.extend([0] * (expected_size - len(flat_grid)))
+            flat_grid = flat_grid[:expected_size]
+
+            grid_array = np.array(flat_grid).reshape(resolution, resolution, resolution)
 
             # Extract occupied voxel centers
             size = max_bound - min_bound
-            voxel_size = size / resolution
+            voxel_edge = size / resolution
 
             occupied_indices = np.argwhere(grid_array)
-            points = min_bound + occupied_indices * voxel_size
+            # Voxel centers at (index + 0.5) * edge
+            points = min_bound + (occupied_indices + 0.5) * voxel_edge
 
             return points
 
+        elif method == 'binary_octree_sc':
+            # Decompress binary octree SC format
+            from encoders.compression_methods import decompress_binary_octree_sc
+            return decompress_binary_octree_sc(compressed_data)
+
+        elif method == 'octree_sc':
+            # Decompress octree SC format (point-preserving)
+            from encoders.compression_methods import decompress_octree_sc
+            return decompress_octree_sc(compressed_data)
+
+        elif method == 'kdtree_sc':
+            # Decompress K-D tree SC format (point-preserving)
+            from encoders.compression_methods import decompress_kdtree_sc
+            return decompress_kdtree_sc(compressed_data)
+
+        elif method == 'adaptive_voxel_sc':
+            # Decompress adaptive voxel SC format
+            from encoders.compression_methods import decompress_adaptive_voxel_sc
+            return decompress_adaptive_voxel_sc(compressed_data)
+
+        elif method == 'binary_octree':
+            # Decompress binary octree (dict format) - legacy
+            from encoders.compression_methods import decompress_binary_octree
+            return decompress_binary_octree(compressed_data)
+
+        elif method == 'octree':
+            # Decompress standard octree - legacy
+            from encoders.compression_methods import decompress_octree
+            return decompress_octree(compressed_data)
+
+        elif method == 'kdtree':
+            # Decompress K-D tree (stores actual points) - legacy
+            from encoders.compression_methods import decompress_kdtree
+            return decompress_kdtree(compressed_data)
+
+        elif method == 'bsp_tree':
+            # Decompress BSP tree (stores points at leaves) - legacy
+            from encoders.compression_methods import decompress_bsp_tree
+            return decompress_bsp_tree(compressed_data)
+
+        elif method == 'adaptive_voxel':
+            # Decompress adaptive voxel grid - legacy
+            from encoders.compression_methods import decompress_adaptive_voxel
+            return decompress_adaptive_voxel(compressed_data)
+
         else:
-            # For tree-based methods, we can't easily reconstruct points
-            # without implementing full decompression
+            # Unknown method
             return None
 
     except Exception as e:
@@ -237,6 +495,10 @@ def analyze_method(method_name, base_dir, original_dir, num_points=2048):
             'compression_ratio': 0,
             'avg_chamfer_distance': 0,
             'avg_hausdorff_distance': 0,
+            'avg_f_score': 0,
+            'avg_precision': 0,
+            'avg_recall': 0,
+            'avg_volumetric_iou': 0,
         }
     }
 
@@ -252,9 +514,16 @@ def analyze_method(method_name, base_dir, original_dir, num_points=2048):
 
     classes = train_meta['classes']
 
+    # Try to get slices/resolution from metadata for threshold calculation
+    slices = train_meta.get('slices', 32)
+
     # Collect statistics per class
     chamfer_distances = []
     hausdorff_distances = []
+    f_scores = []
+    precisions = []
+    recalls = []
+    volumetric_ious = []
 
     for class_name in tqdm(classes, desc=f"Classes ({method_name})", leave=False):
         class_stats = {
@@ -309,12 +578,24 @@ def analyze_method(method_name, base_dir, original_dir, num_points=2048):
                                     )
                                     reconstructed = reconstructed[indices]
 
-                                # Compute distances
+                                # Compute Chamfer and Hausdorff distances
                                 cd = compute_chamfer_distance(original_points, reconstructed)
                                 hd = compute_hausdorff_distance(original_points, reconstructed)
 
                                 chamfer_distances.append(cd)
                                 hausdorff_distances.append(hd)
+
+                                # Compute F-Score with method-specific threshold
+                                # Threshold depends on the method's resolution/quantization
+                                threshold = get_fscore_threshold(method_name, compressed_data, default_slices=slices)
+                                fscore_result = compute_fscore(original_points, reconstructed, threshold)
+                                f_scores.append(fscore_result['f_score'])
+                                precisions.append(fscore_result['precision'])
+                                recalls.append(fscore_result['recall'])
+
+                                # Compute Volumetric IoU (resolution=32 to match compression methods)
+                                iou = compute_volumetric_iou(original_points, reconstructed, resolution=32)
+                                volumetric_ious.append(iou)
 
         results['classes'][class_name] = class_stats
 
@@ -335,6 +616,22 @@ def analyze_method(method_name, base_dir, original_dir, num_points=2048):
         results['summary']['hausdorff_std'] = float(np.std(hausdorff_distances))
     else:
         results['summary']['avg_hausdorff_distance'] = None
+
+    if f_scores:
+        results['summary']['avg_f_score'] = float(np.mean(f_scores))
+        results['summary']['f_score_std'] = float(np.std(f_scores))
+        results['summary']['avg_precision'] = float(np.mean(precisions))
+        results['summary']['avg_recall'] = float(np.mean(recalls))
+    else:
+        results['summary']['avg_f_score'] = None
+        results['summary']['avg_precision'] = None
+        results['summary']['avg_recall'] = None
+
+    if volumetric_ious:
+        results['summary']['avg_volumetric_iou'] = float(np.mean(volumetric_ious))
+        results['summary']['volumetric_iou_std'] = float(np.std(volumetric_ious))
+    else:
+        results['summary']['avg_volumetric_iou'] = None
 
     # Load timing from compression log
     log_file = os.path.join(base_dir, 'compression_log.json')
@@ -411,58 +708,200 @@ def compare_all_methods(base_dir, original_dir, output_dir, num_points=2048):
 
 
 def generate_summary_report(all_results, output_dir):
-    """Generate human-readable summary report."""
+    """Generate human-readable summary report with cost-benefit analysis."""
     report_file = os.path.join(output_dir, 'comparison_summary.txt')
 
     with open(report_file, 'w') as f:
-        f.write("="*80 + "\n")
-        f.write("COMPRESSION METHODS COMPARISON SUMMARY\n")
-        f.write("="*80 + "\n\n")
+        f.write("="*100 + "\n")
+        f.write("COMPRESSION METHODS COST-BENEFIT ANALYSIS\n")
+        f.write("="*100 + "\n\n")
 
-        # Summary table
-        f.write("Method Comparison:\n")
+        # Separate voxel and point methods into two tables for fair comparison
+        voxel_methods = {k: v for k, v in all_results.items()
+                        if METHOD_CATEGORIES.get(k, 'unknown') == 'voxel'}
+        point_methods = {k: v for k, v in all_results.items()
+                        if METHOD_CATEGORIES.get(k, 'unknown') == 'point'}
+
+        def write_method_table(methods_dict, title):
+            """Helper to write a methods table."""
+            if not methods_dict:
+                return
+
+            f.write(f"{title}\n")
+            f.write("-"*110 + "\n")
+            f.write(f"{'Method':<25} {'Comp Ratio':>10} {'F-Score':>8} {'Precision':>9} "
+                    f"{'Recall':>8} {'Chamfer':>10} {'Vol IoU':>8}\n")
+            f.write("-"*110 + "\n")
+
+            # Sort by compression ratio (descending)
+            sorted_methods = sorted(
+                methods_dict.items(),
+                key=lambda x: -x[1]['summary']['compression_ratio']
+            )
+
+            for method, result in sorted_methods:
+                summary = result['summary']
+                f.write(f"{method:<25} ")
+                f.write(f"{summary['compression_ratio']:>10.2f}x ")
+
+                if summary.get('avg_f_score') is not None:
+                    f.write(f"{summary['avg_f_score']:>8.2%} ")
+                    f.write(f"{summary['avg_precision']:>9.2%} ")
+                    f.write(f"{summary['avg_recall']:>8.2%} ")
+                else:
+                    f.write(f"{'N/A':>8} {'N/A':>9} {'N/A':>8} ")
+
+                if summary.get('avg_chamfer_distance') is not None:
+                    f.write(f"{summary['avg_chamfer_distance']:>10.6f} ")
+                else:
+                    f.write(f"{'N/A':>10} ")
+
+                if summary.get('avg_volumetric_iou') is not None:
+                    f.write(f"{summary['avg_volumetric_iou']:>8.2%}")
+                else:
+                    f.write(f"{'N/A':>8}")
+
+                f.write("\n")
+
+            f.write("-"*110 + "\n\n")
+
+        # Write voxel-based methods table
+        write_method_table(voxel_methods,
+            "VOXEL-BASED METHODS (output voxel centers, lossy)")
+
+        # Write point-preserving methods table
+        write_method_table(point_methods,
+            "POINT-PRESERVING METHODS (reconstruct coordinates, higher fidelity)")
+
+        # Category explanation
+        f.write("CATEGORY EXPLANATION\n")
         f.write("-"*80 + "\n")
-        f.write(f"{'Method':<25} {'Files':>8} {'Avg Size':>12} {'Time/File':>12} "
-                f"{'Comp Ratio':>10} {'Chamfer':>10}\n")
-        f.write("-"*80 + "\n")
-
-        sorted_methods = sorted(
-            all_results.items(),
-            key=lambda x: x[1]['summary']['avg_file_size']
-        )
-
-        for method, result in sorted_methods:
-            summary = result['summary']
-            f.write(f"{method:<25} "
-                   f"{summary['total_files']:>8d} "
-                   f"{summary['avg_file_size']/1024:>10.2f} KB "
-                   f"{summary['avg_time_per_file']:>10.4f} s "
-                   f"{summary['compression_ratio']:>10.2f}x ")
-
-            if summary['avg_chamfer_distance'] is not None:
-                f.write(f"{summary['avg_chamfer_distance']:>10.6f}")
-            else:
-                f.write(f"{'N/A':>10}")
-
-            f.write("\n")
-
+        f.write("  voxel  = Lossy methods that convert points to voxel occupancy grids\n")
+        f.write("           (spatial precision limited to voxel resolution)\n")
+        f.write("  point  = Methods that preserve original point coordinates (quantized)\n")
+        f.write("           (higher fidelity but typically lower compression)\n")
         f.write("-"*80 + "\n\n")
 
-        # Best methods by metric
-        f.write("Best Methods by Metric:\n")
-        f.write("-"*80 + "\n")
+        # Fidelity tiers ranking
+        f.write("METHODS RANKED BY COMPRESSION RATIO WITHIN FIDELITY TIERS\n")
+        f.write("-"*100 + "\n")
 
-        # Smallest file size
-        best_size = min(all_results.items(),
-                       key=lambda x: x[1]['summary']['avg_file_size'])
-        f.write(f"Smallest File Size: {best_size[0]} "
-               f"({best_size[1]['summary']['avg_file_size']/1024:.2f} KB)\n")
+        methods_with_fscore = {k: v for k, v in all_results.items()
+                              if v['summary'].get('avg_f_score') is not None}
 
-        # Fastest
-        best_speed = min(all_results.items(),
-                        key=lambda x: x[1]['summary']['avg_time_per_file'])
-        f.write(f"Fastest: {best_speed[0]} "
-               f"({best_speed[1]['summary']['avg_time_per_file']:.4f} s/file)\n")
+        if methods_with_fscore:
+            # Tier 1: F-Score > 95%
+            tier1 = [(k, v) for k, v in methods_with_fscore.items()
+                     if v['summary']['avg_f_score'] > 0.95]
+            tier1.sort(key=lambda x: x[1]['summary']['compression_ratio'], reverse=True)
+
+            # Tier 2: F-Score > 90%
+            tier2 = [(k, v) for k, v in methods_with_fscore.items()
+                     if 0.90 < v['summary']['avg_f_score'] <= 0.95]
+            tier2.sort(key=lambda x: x[1]['summary']['compression_ratio'], reverse=True)
+
+            # Tier 3: F-Score > 85%
+            tier3 = [(k, v) for k, v in methods_with_fscore.items()
+                     if 0.85 < v['summary']['avg_f_score'] <= 0.90]
+            tier3.sort(key=lambda x: x[1]['summary']['compression_ratio'], reverse=True)
+
+            # Tier 4: F-Score <= 85%
+            tier4 = [(k, v) for k, v in methods_with_fscore.items()
+                     if v['summary']['avg_f_score'] <= 0.85]
+            tier4.sort(key=lambda x: x[1]['summary']['compression_ratio'], reverse=True)
+
+            f.write("\n[TIER 1: Excellent Fidelity (F-Score > 95%)]\n")
+            if tier1:
+                for method, result in tier1:
+                    s = result['summary']
+                    f.write(f"  {method:<25} {s['compression_ratio']:>6.1f}x compression, "
+                           f"{s['avg_f_score']:.1%} F-Score\n")
+            else:
+                f.write("  (no methods in this tier)\n")
+
+            f.write("\n[TIER 2: Good Fidelity (F-Score 90-95%)]\n")
+            if tier2:
+                for method, result in tier2:
+                    s = result['summary']
+                    f.write(f"  {method:<25} {s['compression_ratio']:>6.1f}x compression, "
+                           f"{s['avg_f_score']:.1%} F-Score\n")
+            else:
+                f.write("  (no methods in this tier)\n")
+
+            f.write("\n[TIER 3: Acceptable Fidelity (F-Score 85-90%)]\n")
+            if tier3:
+                for method, result in tier3:
+                    s = result['summary']
+                    f.write(f"  {method:<25} {s['compression_ratio']:>6.1f}x compression, "
+                           f"{s['avg_f_score']:.1%} F-Score\n")
+            else:
+                f.write("  (no methods in this tier)\n")
+
+            f.write("\n[TIER 4: Lower Fidelity (F-Score <= 85%)]\n")
+            if tier4:
+                for method, result in tier4:
+                    s = result['summary']
+                    f.write(f"  {method:<25} {s['compression_ratio']:>6.1f}x compression, "
+                           f"{s['avg_f_score']:.1%} F-Score\n")
+            else:
+                f.write("  (no methods in this tier)\n")
+
+        f.write("\n" + "-"*100 + "\n\n")
+
+        # Pareto-optimal methods
+        f.write("PARETO-OPTIMAL METHODS (Best compression at each fidelity level)\n")
+        f.write("-"*100 + "\n")
+
+        if methods_with_fscore:
+            # Find Pareto frontier
+            pareto_methods = []
+            sorted_by_fscore = sorted(methods_with_fscore.items(),
+                                     key=lambda x: x[1]['summary']['avg_f_score'],
+                                     reverse=True)
+
+            max_ratio = -1
+            for method, result in sorted_by_fscore:
+                ratio = result['summary']['compression_ratio']
+                if ratio > max_ratio:
+                    pareto_methods.append((method, result))
+                    max_ratio = ratio
+
+            for method, result in pareto_methods:
+                s = result['summary']
+                f.write(f"  {method:<25} {s['compression_ratio']:>6.1f}x compression @ "
+                       f"{s['avg_f_score']:.1%} F-Score\n")
+
+        f.write("\n" + "-"*100 + "\n\n")
+
+        # Tradeoff narrative
+        f.write("TRADEOFF ANALYSIS\n")
+        f.write("-"*100 + "\n")
+
+        # Highlight binary_encoder methods
+        binary_methods = {k: v for k, v in all_results.items() if 'binary_encoder' in k}
+        if binary_methods and methods_with_fscore:
+            f.write("\nbinary_encoder methods comparison:\n")
+            for method, result in binary_methods.items():
+                s = result['summary']
+                if s.get('avg_f_score') is not None:
+                    f.write(f"  * {method} achieves {s['avg_f_score']:.1%} F-Score "
+                           f"with {s['compression_ratio']:.1f}x compression\n")
+
+            # Compare to point-preserving methods
+            point_methods = {k: v for k, v in methods_with_fscore.items()
+                           if 'quantized' in k.lower()}
+            if point_methods:
+                f.write("\nPoint-preserving methods comparison:\n")
+                for method, result in point_methods.items():
+                    s = result['summary']
+                    f.write(f"  * {method} achieves {s['avg_f_score']:.1%} F-Score "
+                           f"with {s['compression_ratio']:.1f}x compression\n")
+
+        f.write("\n" + "-"*100 + "\n\n")
+
+        # Best methods summary
+        f.write("BEST METHODS BY METRIC\n")
+        f.write("-"*100 + "\n")
 
         # Best compression ratio
         best_ratio = max(all_results.items(),
@@ -470,22 +909,44 @@ def generate_summary_report(all_results, output_dir):
         f.write(f"Best Compression Ratio: {best_ratio[0]} "
                f"({best_ratio[1]['summary']['compression_ratio']:.2f}x)\n")
 
-        # Most accurate (lowest Chamfer distance)
-        methods_with_accuracy = {k: v for k, v in all_results.items()
-                                if v['summary']['avg_chamfer_distance'] is not None}
-        if methods_with_accuracy:
-            best_accuracy = min(methods_with_accuracy.items(),
-                              key=lambda x: x[1]['summary']['avg_chamfer_distance'])
-            f.write(f"Most Accurate: {best_accuracy[0]} "
-                   f"(Chamfer: {best_accuracy[1]['summary']['avg_chamfer_distance']:.6f})\n")
+        # Best F-Score
+        if methods_with_fscore:
+            best_fscore = max(methods_with_fscore.items(),
+                            key=lambda x: x[1]['summary']['avg_f_score'])
+            f.write(f"Best F-Score: {best_fscore[0]} "
+                   f"({best_fscore[1]['summary']['avg_f_score']:.2%})\n")
 
-        f.write("-"*80 + "\n")
+        # Best Volumetric IoU
+        methods_with_iou = {k: v for k, v in all_results.items()
+                          if v['summary'].get('avg_volumetric_iou') is not None}
+        if methods_with_iou:
+            best_iou = max(methods_with_iou.items(),
+                         key=lambda x: x[1]['summary']['avg_volumetric_iou'])
+            f.write(f"Best Volumetric IoU: {best_iou[0]} "
+                   f"({best_iou[1]['summary']['avg_volumetric_iou']:.2%})\n")
+
+        # Lowest Chamfer distance
+        methods_with_chamfer = {k: v for k, v in all_results.items()
+                               if v['summary'].get('avg_chamfer_distance') is not None}
+        if methods_with_chamfer:
+            best_chamfer = min(methods_with_chamfer.items(),
+                              key=lambda x: x[1]['summary']['avg_chamfer_distance'])
+            f.write(f"Lowest Chamfer Distance: {best_chamfer[0]} "
+                   f"({best_chamfer[1]['summary']['avg_chamfer_distance']:.6f})\n")
+
+        # Fastest
+        best_speed = min(all_results.items(),
+                        key=lambda x: x[1]['summary']['avg_time_per_file'])
+        f.write(f"Fastest Compression: {best_speed[0]} "
+               f"({best_speed[1]['summary']['avg_time_per_file']:.4f} s/file)\n")
+
+        f.write("\n" + "="*100 + "\n")
 
     print(f"Saved summary report to {report_file}")
 
 
 def generate_visualizations(all_results, output_dir):
-    """Generate comparison visualizations."""
+    """Generate comparison visualizations including Pareto frontier."""
     figures_dir = os.path.join(output_dir, 'figures')
 
     # Prepare data
@@ -501,6 +962,20 @@ def generate_visualizations(all_results, output_dir):
         if cd is not None:
             chamfer_dists.append(cd)
             chamfer_methods.append(m)
+
+    # Collect F-Score data
+    fscore_methods = []
+    fscores = []
+    fscore_ratios = []
+    for m in methods:
+        fs = all_results[m]['summary'].get('avg_f_score')
+        if fs is not None:
+            fscore_methods.append(m)
+            fscores.append(fs)
+            fscore_ratios.append(all_results[m]['summary']['compression_ratio'])
+
+    # Identify binary_encoder methods for highlighting
+    binary_encoder_indices = [i for i, m in enumerate(fscore_methods) if 'binary_encoder' in m]
 
     # Figure 1: File Size Comparison
     plt.figure(figsize=(12, 6))
@@ -545,7 +1020,29 @@ def generate_visualizations(all_results, output_dir):
         plt.savefig(os.path.join(figures_dir, 'accuracy_comparison.png'), dpi=300)
         plt.close()
 
-    # Figure 5: Speed vs Size Scatter
+    # Figure 5: F-Score Comparison (NEW)
+    if fscores:
+        plt.figure(figsize=(12, 6))
+        colors_fscore = plt.cm.viridis(np.linspace(0, 1, len(fscore_methods)))
+        # Sort by F-Score for better visualization
+        sorted_indices = np.argsort(fscores)
+        sorted_methods = [fscore_methods[i] for i in sorted_indices]
+        sorted_fscores = [fscores[i] for i in sorted_indices]
+        sorted_colors = [colors_fscore[i] for i in sorted_indices]
+
+        bars = plt.barh(sorted_methods, sorted_fscores, color=sorted_colors)
+        plt.xlabel('F-Score', fontsize=12)
+        plt.ylabel('Method', fontsize=12)
+        plt.title('F-Score Comparison (Higher is Better)', fontsize=14, fontweight='bold')
+        plt.xlim(0, 1)
+        # Add vertical line at 0.90 threshold
+        plt.axvline(x=0.90, color='red', linestyle='--', linewidth=2, label='90% threshold')
+        plt.legend()
+        plt.tight_layout()
+        plt.savefig(os.path.join(figures_dir, 'fscore_comparison.png'), dpi=300)
+        plt.close()
+
+    # Figure 6: Speed vs Size Scatter
     plt.figure(figsize=(10, 8))
     plt.scatter(file_sizes, times, c=ratios, s=200, cmap='viridis', alpha=0.7, edgecolors='black')
     for i, method in enumerate(methods):
@@ -559,7 +1056,7 @@ def generate_visualizations(all_results, output_dir):
     plt.savefig(os.path.join(figures_dir, 'speed_vs_size.png'), dpi=300)
     plt.close()
 
-    # Figure 6: Accuracy vs Size (if available)
+    # Figure 7: Accuracy vs Size (Chamfer)
     if chamfer_dists:
         chamfer_sizes = [all_results[m]['summary']['avg_file_size'] / 1024
                         for m in chamfer_methods]
@@ -578,6 +1075,142 @@ def generate_visualizations(all_results, output_dir):
         plt.title('Accuracy vs Size Trade-off', fontsize=14, fontweight='bold')
         plt.tight_layout()
         plt.savefig(os.path.join(figures_dir, 'accuracy_vs_size.png'), dpi=300)
+        plt.close()
+
+    # Figure 8: PARETO FRONTIER PLOT (Compression Ratio vs F-Score) - PRIMARY
+    if fscores:
+        plt.figure(figsize=(12, 8))
+
+        # Create scatter plot
+        fscore_ratios_arr = np.array(fscore_ratios)
+        fscores_arr = np.array(fscores)
+
+        # Plot all methods
+        scatter = plt.scatter(fscore_ratios_arr, fscores_arr, c='steelblue',
+                             s=150, alpha=0.7, edgecolors='black', label='Other methods')
+
+        # Highlight binary_encoder methods with stars
+        if binary_encoder_indices:
+            binary_ratios = [fscore_ratios[i] for i in binary_encoder_indices]
+            binary_fscores = [fscores[i] for i in binary_encoder_indices]
+            plt.scatter(binary_ratios, binary_fscores, c='gold', s=300,
+                       marker='*', edgecolors='black', linewidths=1.5,
+                       label='binary_encoder methods', zorder=5)
+
+        # Find and draw Pareto frontier
+        # Sort by compression ratio
+        sorted_indices = np.argsort(fscore_ratios_arr)
+        pareto_ratios = []
+        pareto_fscores = []
+        max_fscore = -1
+        for idx in sorted_indices:
+            if fscores_arr[idx] > max_fscore:
+                pareto_ratios.append(fscore_ratios_arr[idx])
+                pareto_fscores.append(fscores_arr[idx])
+                max_fscore = fscores_arr[idx]
+
+        # Also add points going backwards to complete frontier
+        sorted_indices_desc = sorted_indices[::-1]
+        max_ratio = -1
+        for idx in sorted_indices_desc:
+            if fscore_ratios_arr[idx] > max_ratio:
+                if (fscore_ratios_arr[idx], fscores_arr[idx]) not in zip(pareto_ratios, pareto_fscores):
+                    pareto_ratios.append(fscore_ratios_arr[idx])
+                    pareto_fscores.append(fscores_arr[idx])
+                max_ratio = fscore_ratios_arr[idx]
+
+        # Sort pareto points for line drawing
+        pareto_points = sorted(zip(pareto_ratios, pareto_fscores))
+        if pareto_points:
+            pareto_ratios_sorted, pareto_fscores_sorted = zip(*pareto_points)
+            plt.plot(pareto_ratios_sorted, pareto_fscores_sorted, 'r--', linewidth=2,
+                    label='Pareto frontier', alpha=0.7)
+
+        # Add labels for each point
+        for i, method in enumerate(fscore_methods):
+            plt.annotate(method, (fscore_ratios[i], fscores[i]),
+                        xytext=(5, 5), textcoords='offset points', fontsize=8)
+
+        # Add acceptable fidelity threshold region
+        plt.axhline(y=0.90, color='green', linestyle='--', linewidth=2, alpha=0.7)
+        plt.fill_between([0, max(fscore_ratios) * 1.1], 0.90, 1.0, alpha=0.1, color='green',
+                        label='Acceptable fidelity (F > 90%)')
+
+        plt.xscale('log')
+        plt.xlabel('Compression Ratio (log scale)', fontsize=12)
+        plt.ylabel('F-Score', fontsize=12)
+        plt.title('Pareto Frontier: Compression Ratio vs F-Score', fontsize=14, fontweight='bold')
+        plt.ylim(0, 1.05)
+        plt.legend(loc='lower right')
+        plt.grid(True, alpha=0.3)
+        plt.tight_layout()
+        plt.savefig(os.path.join(figures_dir, 'pareto_frontier.png'), dpi=300)
+        plt.close()
+
+    # Figure 9: Volumetric IoU Comparison (NEW)
+    iou_methods = []
+    ious = []
+    for m in methods:
+        iou = all_results[m]['summary'].get('avg_volumetric_iou')
+        if iou is not None:
+            iou_methods.append(m)
+            ious.append(iou)
+
+    if ious:
+        plt.figure(figsize=(12, 6))
+        colors_iou = plt.cm.viridis(np.linspace(0, 1, len(iou_methods)))
+        # Sort by IoU for better visualization
+        sorted_indices = np.argsort(ious)
+        sorted_methods = [iou_methods[i] for i in sorted_indices]
+        sorted_ious = [ious[i] for i in sorted_indices]
+
+        bars = plt.barh(sorted_methods, sorted_ious, color=colors_iou)
+        plt.xlabel('Volumetric IoU', fontsize=12)
+        plt.ylabel('Method', fontsize=12)
+        plt.title('Volumetric IoU Comparison (Higher is Better)', fontsize=14, fontweight='bold')
+        plt.xlim(0, 1)
+        plt.tight_layout()
+        plt.savefig(os.path.join(figures_dir, 'volumetric_iou_comparison.png'), dpi=300)
+        plt.close()
+
+    # Figure 10: Combined metrics radar/comparison (F-Score vs Compression for each method)
+    if fscores:
+        plt.figure(figsize=(12, 8))
+
+        # Normalize compression ratios to [0, 1] for visualization
+        max_ratio = max(fscore_ratios)
+        normalized_ratios = [r / max_ratio for r in fscore_ratios]
+
+        # Create grouped bar chart
+        x = np.arange(len(fscore_methods))
+        width = 0.35
+
+        fig, ax1 = plt.subplots(figsize=(14, 6))
+
+        # F-Score bars
+        bars1 = ax1.bar(x - width/2, fscores, width, label='F-Score', color='steelblue')
+        ax1.set_ylabel('F-Score', color='steelblue', fontsize=12)
+        ax1.tick_params(axis='y', labelcolor='steelblue')
+        ax1.set_ylim(0, 1.1)
+
+        # Compression ratio on secondary axis
+        ax2 = ax1.twinx()
+        bars2 = ax2.bar(x + width/2, fscore_ratios, width, label='Compression Ratio', color='coral')
+        ax2.set_ylabel('Compression Ratio', color='coral', fontsize=12)
+        ax2.tick_params(axis='y', labelcolor='coral')
+
+        ax1.set_xlabel('Method', fontsize=12)
+        ax1.set_xticks(x)
+        ax1.set_xticklabels(fscore_methods, rotation=45, ha='right')
+        ax1.set_title('F-Score vs Compression Ratio by Method', fontsize=14, fontweight='bold')
+
+        # Add legend
+        lines1, labels1 = ax1.get_legend_handles_labels()
+        lines2, labels2 = ax2.get_legend_handles_labels()
+        ax1.legend(lines1 + lines2, labels1 + labels2, loc='upper left')
+
+        plt.tight_layout()
+        plt.savefig(os.path.join(figures_dir, 'fscore_vs_compression.png'), dpi=300)
         plt.close()
 
     print(f"Saved visualizations to {figures_dir}")

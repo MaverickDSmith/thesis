@@ -20,7 +20,7 @@ class VoxelNet3D(pl.LightningModule):
     def __init__(
         self,
         num_classes=40,
-        input_size=33,  # 33x33x33 for slices=32
+        input_size=32,  # 32x32x32 for slices=32
         learning_rate=1e-3,
         weight_decay=1e-4,
         dropout=0.5
@@ -39,7 +39,7 @@ class VoxelNet3D(pl.LightningModule):
             nn.Conv3d(32, 32, kernel_size=3, padding=1),
             nn.BatchNorm3d(32),
             nn.ReLU(inplace=True),
-            nn.MaxPool3d(kernel_size=2, stride=2)  # 33 -> 16
+            nn.MaxPool3d(kernel_size=2, stride=2)  # 32 -> 16
         )
 
         self.conv2 = nn.Sequential(
@@ -173,7 +173,7 @@ class VoxelNet2DMultiView(pl.LightningModule):
     def __init__(
         self,
         num_classes=40,
-        input_size=33,
+        input_size=32,
         learning_rate=1e-3,
         weight_decay=1e-4,
         dropout=0.5,
@@ -347,7 +347,7 @@ class VoxelNetHybrid(pl.LightningModule):
     def __init__(
         self,
         num_classes=40,
-        input_size=33,
+        input_size=32,
         learning_rate=1e-3,
         weight_decay=1e-4,
         dropout=0.5
@@ -471,10 +471,10 @@ class VoxelNetHybrid(pl.LightningModule):
 
 
 if __name__ == "__main__":
-    # Test models
+    # Test models with 32^3 voxel grids (slices=32 means exactly 32 voxels per axis)
     print("Testing VoxelNet3D...")
     model_3d = VoxelNet3D(num_classes=40)
-    dummy_input = torch.randn(2, 33, 33, 33)
+    dummy_input = torch.randn(2, 32, 32, 32)
     output = model_3d(dummy_input)
     print(f"  Input shape: {dummy_input.shape}")
     print(f"  Output shape: {output.shape}")

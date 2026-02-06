@@ -10,6 +10,7 @@ logs/
 compression_comparison/
 *.voxel
 *.log
+examples/
 
 # IDE
 .vscode/
@@ -17,6 +18,7 @@ compression_comparison/
 
 # Claude Code
 .claude/
+CLAUDE.md
 
 # OS
 .DS_Store
