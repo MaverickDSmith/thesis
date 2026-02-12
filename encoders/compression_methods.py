@@ -1415,6 +1415,12 @@ METHOD_CATEGORIES = {
     # For binary_encoder methods (handled separately in compress_dataset.py)
     'binary_encoder_distance': 'voxel',
     'binary_encoder_approx': 'voxel',
+    # Space-filling curve methods (Morton and Hilbert)
+    # These use space-filling curves for better spatial locality in 1D representation
+    'spacefilling_morton_approx': 'voxel',
+    'spacefilling_morton_distance': 'voxel',
+    'spacefilling_hilbert_approx': 'voxel',
+    'spacefilling_hilbert_distance': 'voxel',
 }
 
 # Legacy methods (inefficient, for reference only - not included in comparisons)

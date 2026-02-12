@@ -49,7 +49,7 @@ def test_compression_methods():
         try:
             # Get default parameters
             if 'octree' in method_name:
-                kwargs = {'max_depth': 6}
+                kwargs = {'max_depth': 5}  # 2^5=32 resolution to match voxel methods
             elif method_name == 'voxel_grid':
                 kwargs = {'resolution': 16}
             elif method_name == 'rle_voxel':
@@ -78,14 +78,14 @@ def test_compression_methods():
                 'compressed': compressed
             }
 
-            print(f"✓ ({size/1024:.2f} KB)")
+            print(f"OK ({size/1024:.2f} KB)")
 
         except Exception as e:
             results[method_name] = {
                 'success': False,
                 'error': str(e)
             }
-            print(f"✗ ({str(e)[:50]})")
+            print(f"FAIL ({str(e)[:50]})")
 
     # Test binary encoder methods
     print("\nTesting binary_encoder methods...")
@@ -129,14 +129,14 @@ def test_compression_methods():
                 'compressed': compressed
             }
 
-            print(f"✓ ({size/1024:.2f} KB, {num_ones} occupied voxels)")
+            print(f"OK ({size/1024:.2f} KB, {num_ones} occupied voxels)")
 
         except Exception as e:
             results[method_name] = {
                 'success': False,
                 'error': str(e)
             }
-            print(f"✗ ({str(e)[:50]})")
+            print(f"FAIL ({str(e)[:50]})")
 
     # Summary
     print("\n" + "="*80)
@@ -196,21 +196,19 @@ def test_compression_methods():
                 decoded_bitarr, dec_min_bound, dec_max_bound = sc_decoder(encoded)
                 size = dec_max_bound - dec_min_bound
 
-                # Convert bitarray to numpy array for binary_decoder
-                grid_bits = np.array(decoded_bitarr.tolist())
-
-                reconstructed = binary_decoder(grid_bits, slices, size, dec_min_bound)
+                # Pass bitarray directly to binary_decoder (it expects bitarray, not numpy)
+                reconstructed = binary_decoder(decoded_bitarr, slices, size, dec_min_bound)
 
             else:
                 reconstructed = decompress_to_points(compressed_data)
 
             if reconstructed is not None and len(reconstructed) > 0:
-                print(f"✓ ({len(reconstructed)} points reconstructed)")
+                print(f"OK ({len(reconstructed)} points reconstructed)")
             else:
-                print(f"✗ (no points reconstructed)")
+                print(f"FAIL (no points reconstructed)")
 
         except Exception as e:
-            print(f"✗ ({str(e)[:50]})")
+            print(f"FAIL ({str(e)[:50]})")
 
     print("\n" + "="*80)
     print("TEST COMPLETE")
@@ -270,14 +268,14 @@ def test_file_compatibility():
         with open(test_file, 'wb') as f:
             pickle.dump(data, f)
 
-        print(f"✓ (saved to {test_file})")
+        print(f"OK (saved to {test_file})")
 
         # Load
         print("Loading test data...", end=" ")
         with open(test_file, 'rb') as f:
             loaded_data = pickle.load(f)
 
-        print("✓")
+        print("OK")
 
         # Verify
         print("Verifying data integrity...", end=" ")
@@ -285,7 +283,7 @@ def test_file_compatibility():
         assert loaded_data['num_ones'] == num_ones
         assert loaded_data['num_points'] == len(points)
         assert loaded_data['slices'] == 16
-        print("✓")
+        print("OK")
 
         # Decompress
         print("Decompressing...", end=" ")
@@ -294,11 +292,10 @@ def test_file_compatibility():
         decoded_bitarr, dec_min_bound, dec_max_bound = sc_decoder(loaded_data['encoded'])
         size = dec_max_bound - dec_min_bound
 
-        # Convert bitarray to numpy array for binary_decoder
-        grid_bits = np.array(decoded_bitarr.tolist())
-        reconstructed = binary_decoder(grid_bits, loaded_data['slices'], size, dec_min_bound)
+        # Pass bitarray directly to binary_decoder (it expects bitarray, not numpy)
+        reconstructed = binary_decoder(decoded_bitarr, loaded_data['slices'], size, dec_min_bound)
 
-        print(f"✓ ({len(reconstructed)} points)")
+        print(f"OK ({len(reconstructed)} points)")
 
     print("\n" + "="*80)
     print("FILE FORMAT TEST COMPLETE")
@@ -319,7 +316,7 @@ def main():
         test_file_compatibility()
 
         print("\n" + "="*80)
-        print("ALL TESTS PASSED ✓")
+        print("ALL TESTS PASSED OK")
         print("="*80 + "\n")
 
         print("You can now run the full pipeline:")
@@ -329,7 +326,7 @@ def main():
 
     except Exception as e:
         print("\n" + "="*80)
-        print("TEST FAILED ✗")
+        print("TEST FAILED FAIL")
         print("="*80)
         print(f"\nError: {e}")
         import traceback

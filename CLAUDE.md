@@ -8,11 +8,103 @@ This is a 3D voxel classification pipeline for ModelNet40 dataset. The project c
 
 **NEW: Compression Study** - The project now includes a comprehensive compression comparison framework to evaluate different 3D point cloud compression methods. See [docs/USER_GUIDE.md](docs/USER_GUIDE.md) and [docs/TECHNICAL_REFERENCE.md](docs/TECHNICAL_REFERENCE.md) for details.
 
+
+## Claude Behavior Guidelines
+
+### File Creation Rules
+**ONLY create new files when:**
+- User explicitly requests a new file ("create a file for X")
+- Implementing a new module that needs its own file
+- Adding a test file for new functionality
+- Creating required config files (YAML, JSON)
+
+**NEVER create files for:**
+- Explanations (explain in chat instead)
+- Examples (show in chat with code blocks)
+- Summaries or "decision logs" (use git commits)
+- Tracking changes (that's what git history is for)
+- Documentation unless explicitly requested
+
+**Markdown files are expensive:**
+- Each .md file costs tokens when I read it
+- Only create .md files when user specifically asks
+- Don't create docs/guides/notes/logs unless requested
+
+### Code Modification Rules
+**When reviewing/debugging code:**
+1. Identify the issue
+2. Explain the problem in chat
+3. Suggest a fix in chat
+4. Wait for user to say "implement that" before writing code
+
+**Don't preemptively:**
+- Rewrite entire files
+- Create multiple solution attempts
+- Refactor unless asked
+
+### Communication Style
+- Be concise by default
+- Use chat for explanations, not new files
+- Ask clarifying questions before substantial work
+- If explanation requires >3 paragraphs, ask if user wants more detail
+
+
+## Restricted Operations
+
+### Never Run Without Permission
+- `rm -rf` or mass file deletion
+- `pip install` without updating requirements.txt
+- Modifications to `data/ModelNet40/` (original dataset)
+- GPU training commands (expensive - ask about compute budget first)
+- Full dataset compression (2-4 hours - confirm first)
+
+### Safe Operations (Always OK)
+- `git status`, `git diff`, `git log`
+- Reading files with `cat`, `type`, or Python scripts
+- Running test scripts (e.g., `test_voxelization.py --no-viz`)
+- Quick validation commands
+
+### Ask First
+- `git push` (user may want to review commits)
+- Training runs >10 epochs (time/resource cost)
+- Creating new experiment configs
+- Modifying existing configs (suggest changes, don't edit directly)
+
+
 ## Development Commands
 
 ### Running Python in the Environment
-When running python commands, always use the user's python .venv located in the project, if the environment exists.
-'''.venv\Scripts\python.exe''' 
+**ALWAYS use the virtual environment for all Python commands:**
+```bash
+# Windows (REQUIRED)
+.venv\Scripts\python.exe script.py
+.venv\Scripts\python.exe -m pytest
+
+# DO NOT use system Python
+python script.py  # WRONG
+py script.py      # WRONG
+```
+
+**Installing packages:**
+```bash
+# Correct workflow
+1. Add package to requirements.txt
+2. .venv\Scripts\pip install -r requirements.txt
+
+# NEVER install without updating requirements.txt
+```
+
+**Running specific commands:**
+```bash
+# Training
+.venv\Scripts\python.exe train_with_config.py --config configs/3d_cnn.yaml
+
+# Testing
+.venv\Scripts\python.exe test_voxelization.py
+
+# Compression study
+.venv\Scripts\python.exe test_compression_pipeline.py
+```
 
 ### Setup
 ```bash
@@ -68,9 +160,19 @@ tensorboard --logdir logs
 # Quick test (5 min)
 python test_compression_pipeline.py
 
-# Full compression comparison (2-4 hours)
-python compress_dataset.py
-python compare_methods.py
+# Full compression comparison (2-4 hours) - RECOMMENDED WORKFLOW
+# Step 1: Pre-sample point clouds (ensures fair comparison)
+python sample_pointclouds.py --output_dir data/sampled_pointclouds
+
+# Step 2: Compress using pre-sampled points
+python compress_dataset.py --sampled_dir data/sampled_pointclouds
+
+# Step 3: Compare methods using same pre-sampled points
+python compare_methods.py --sampled_dir data/sampled_pointclouds
+
+# Legacy workflow (not recommended - random sampling affects IoU):
+# python compress_dataset.py --input_dir data/ModelNet40
+# python compare_methods.py --original_dir data/ModelNet40
 
 # Interactive pipeline
 run_compression_study.bat    # Windows
@@ -217,13 +319,14 @@ training:
 ## Important Implementation Details
 
 ### Voxel Grid Resolution
-- `slices=32` creates `(slices+1)³ = 33³ = 35,937` voxels
-- Models expect input shape `(batch, 33, 33, 33)` for slices=32
+- `slices=32` creates exactly `32³ = 32,768` voxels (32 voxels per axis)
+- Models expect input shape `(batch, 32, 32, 32)` for slices=32
+- Voxels fully tile the bounding box with no edge shaving
 - Change `slices` in both preprocessing and training config
 
 ### Model Input Shapes
-- 3D CNN: Expects `(B, 33, 33, 33)`, adds channel dim → `(B, 1, 33, 33, 33)`
-- 2D Multi-View: Extracts 6 views, processes as `(B*6, 1, 33, 33)`
+- 3D CNN: Expects `(B, 32, 32, 32)`, adds channel dim → `(B, 1, 32, 32, 32)`
+- 2D Multi-View: Extracts 6 views, processes as `(B*6, 1, 32, 32)`
 - Hybrid: Like 3D CNN but lighter conv blocks
 
 ### Memory Considerations
@@ -249,8 +352,8 @@ training:
 1. `.voxel` file → pickle.load() → dict with 'grid_encoded', 'label', 'metadata'
 2. `sc_decoder()` → decompress SC-encoded bitarray → binary occupancy grid
 3. Convert to `torch.BoolTensor` → cast to `torch.float32`
-4. Shape: `(33, 33, 33)` for slices=32
-5. DataLoader batches → `(B, 33, 33, 33)`
+4. Shape: `(32, 32, 32)` for slices=32
+5. DataLoader batches → `(B, 32, 32, 32)`
 
 ### Embedding Visualization Workflow
 1. At end of training, callback extracts embeddings from validation set

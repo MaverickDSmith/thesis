@@ -1,9 +1,22 @@
 """
 Compress ModelNet40 dataset using all compression methods.
 
-This script processes the raw ModelNet40 dataset and creates compressed versions
+This script processes the ModelNet40 dataset and creates compressed versions
 using all available compression methods, including the binary_encoder methods
 ('distance' and 'approx') and all methods from compression_methods.py.
+
+IMPORTANT: For fair comparison, use pre-sampled point clouds instead of
+sampling from raw meshes. This ensures:
+1. All compression methods use the SAME sampled points
+2. Evaluation compares against the SAME sampled points
+3. IoU calculations are deterministic and meaningful
+
+Workflow:
+1. First run: python sample_pointclouds.py --output_dir data/sampled_pointclouds
+2. Then run: python compress_dataset.py --sampled_dir data/sampled_pointclouds
+
+If --sampled_dir is not provided, falls back to sampling from raw meshes
+(legacy behavior, not recommended for fair comparison).
 
 Output structure:
 data/compressed_modelnet40/
@@ -36,11 +49,40 @@ sys.path.append(os.path.dirname(os.path.abspath(__file__)))
 from utils.utils import normalize
 from encoders.binary_encoder import binary_encoder_torch, sc_encoder
 from encoders.compression_methods import COMPRESSION_METHODS, METHOD_CATEGORIES
+from encoders.spacefilling_encoder import (
+    spacefilling_encoder_torch,
+    spacefilling_sc_encoder
+)
+
+
+def load_presampled_points(npz_file):
+    """
+    Load pre-sampled point cloud from .npz file.
+
+    Args:
+        npz_file: path to .npz file created by sample_pointclouds.py
+
+    Returns:
+        points (np.ndarray): Normalized point cloud
+        min_bound (np.ndarray): Minimum bounds
+        max_bound (np.ndarray): Maximum bounds
+    """
+    try:
+        data = np.load(npz_file)
+        points = data['points']
+        min_bound = data['min_bound']
+        max_bound = data['max_bound']
+        return points, min_bound, max_bound
+    except Exception as e:
+        return None, None, None
 
 
 def sample_and_normalize_mesh(mesh_file, num_points):
     """
-    Sample and normalize mesh to unit sphere.
+    Sample and normalize mesh to unit sphere (legacy fallback).
+
+    NOTE: For fair comparison, prefer using load_presampled_points() with
+    pre-sampled point clouds from sample_pointclouds.py.
 
     Returns:
         points_normalized (np.ndarray): Normalized point cloud
@@ -105,27 +147,71 @@ def compress_with_binary_encoder(
     }
 
 
-def compress_mesh_all_methods(
-    mesh_file, num_points, methods_config, device='cpu'
+def compress_with_spacefilling_encoder(
+    points, min_bound, max_bound, method, curve_type, slices=32, device='cpu'
 ):
     """
-    Compress a single mesh using all specified methods.
+    Compress using space-filling curve encoder (Morton or Hilbert).
+
+    Space-filling curves preserve spatial locality in the 1D representation,
+    which can improve compression ratios and is beneficial for sequence models.
 
     Args:
-        mesh_file: path to mesh file
-        num_points: number of points to sample
+        points: (N, 3) numpy array of normalized points
+        min_bound: minimum bounds
+        max_bound: maximum bounds
+        method: 'distance' or 'approx' (voxelization method)
+        curve_type: 'morton' or 'hilbert'
+        slices: voxel grid resolution
+        device: 'cpu' or 'cuda'
+
+    Returns:
+        dict with compressed data and metadata
+    """
+    pcd_tensor = torch.from_numpy(points).float().to(device)
+    min_bound_tensor = torch.from_numpy(min_bound).float().to(device)
+    max_bound_tensor = torch.from_numpy(max_bound).float().to(device)
+
+    grid, num_ones, min_bound_binary, max_bound_binary = spacefilling_encoder_torch(
+        pcd=pcd_tensor,
+        slices=slices,
+        min_bound=min_bound_tensor,
+        max_bound=max_bound_tensor,
+        voxel_size=1.0,
+        occupancy_threshold=1,
+        method=method,
+        curve_type=curve_type,
+        return_tensor=False
+    )
+
+    encoded = spacefilling_sc_encoder(grid, min_bound_binary, max_bound_binary, curve_type)
+
+    return {
+        'encoded': encoded,
+        'num_ones': num_ones,
+        'num_points': len(points),
+        'slices': slices,
+        'curve_type': curve_type,
+        'method': f'spacefilling_{curve_type}_{method}'
+    }
+
+
+def compress_points_all_methods(
+    points, min_bound, max_bound, methods_config, device='cpu'
+):
+    """
+    Compress a point cloud using all specified methods.
+
+    Args:
+        points: (N, 3) numpy array of normalized points
+        min_bound: minimum bounds
+        max_bound: maximum bounds
         methods_config: dict mapping method names to parameters
         device: 'cpu' or 'cuda'
 
     Returns:
         dict mapping method names to compressed data and timing info
     """
-    # Sample and normalize
-    points, min_bound, max_bound = sample_and_normalize_mesh(mesh_file, num_points)
-
-    if points is None:
-        return None
-
     results = {}
 
     for method_name, config in methods_config.items():
@@ -138,6 +224,19 @@ def compress_mesh_all_methods(
                 compressed = compress_with_binary_encoder(
                     points, min_bound, max_bound,
                     method=encoder_method,
+                    slices=config.get('slices', 32),
+                    device=device
+                )
+            elif method_name.startswith('spacefilling_'):
+                # Use space-filling curve encoder (morton or hilbert)
+                # Format: spacefilling_{curve_type}_{method}
+                parts = method_name.split('_')
+                curve_type = parts[1]  # 'morton' or 'hilbert'
+                encoder_method = parts[2]  # 'distance' or 'approx'
+                compressed = compress_with_spacefilling_encoder(
+                    points, min_bound, max_bound,
+                    method=encoder_method,
+                    curve_type=curve_type,
                     slices=config.get('slices', 32),
                     device=device
                 )
@@ -168,7 +267,7 @@ def compress_mesh_all_methods(
 
 def process_class_split(
     class_name, split, input_dir, output_base_dir,
-    methods_config, num_points, device, log_data
+    methods_config, num_points, device, log_data, sampled_dir=None
 ):
     """
     Process all meshes in a class/split combination for all methods.
@@ -176,24 +275,34 @@ def process_class_split(
     Args:
         class_name: name of class (e.g., 'airplane')
         split: 'train' or 'test'
-        input_dir: root directory of ModelNet40
+        input_dir: root directory of ModelNet40 (for mesh files) or sampled_pointclouds
         output_base_dir: root directory for compressed output
         methods_config: dict of method configurations
-        num_points: number of points to sample
+        num_points: number of points to sample (only used if sampled_dir is None)
         device: 'cpu' or 'cuda'
         log_data: dict to accumulate logging info
+        sampled_dir: directory containing pre-sampled point clouds (preferred)
 
     Returns:
         dict with per-method statistics for this class/split
     """
-    class_dir = os.path.join(input_dir, class_name, split)
+    # Determine if using pre-sampled points or sampling from meshes
+    use_presampled = sampled_dir is not None
 
-    if not os.path.isdir(class_dir):
-        return None
+    if use_presampled:
+        class_dir = os.path.join(sampled_dir, class_name, split)
+        if not os.path.isdir(class_dir):
+            return None
+        input_files = [f for f in os.listdir(class_dir) if f.endswith('.npz')]
+        file_ext = '.npz'
+    else:
+        class_dir = os.path.join(input_dir, class_name, split)
+        if not os.path.isdir(class_dir):
+            return None
+        input_files = [f for f in os.listdir(class_dir) if f.endswith(('.obj', '.off', '.ply'))]
+        file_ext = None  # Will use original extension
 
-    mesh_files = [f for f in os.listdir(class_dir) if f.endswith(('.obj', '.off', '.ply'))]
-
-    if len(mesh_files) == 0:
+    if len(input_files) == 0:
         return None
 
     # Initialize per-method statistics
@@ -204,25 +313,35 @@ def process_class_split(
         'errors': 0
     } for method in methods_config.keys()}
 
-    # Process each mesh
+    # Process each file
     desc = f"{split}/{class_name[:15]}" if len(class_name) > 15 else f"{split}/{class_name}"
 
-    with tqdm(total=len(mesh_files), desc=desc, unit="mesh", ncols=100,
+    with tqdm(total=len(input_files), desc=desc, unit="mesh", ncols=100,
               bar_format='{l_bar}{bar}| {n_fmt}/{total_fmt} [{elapsed}<{remaining}]') as pbar:
 
-        for mesh_file in mesh_files:
-            mesh_path = os.path.join(class_dir, mesh_file)
-            display_name = mesh_file if len(mesh_file) <= 20 else mesh_file[:17] + "..."
+        for input_file in input_files:
+            input_path = os.path.join(class_dir, input_file)
+            display_name = input_file if len(input_file) <= 20 else input_file[:17] + "..."
             pbar.set_description(f"{split}/{class_name[:12]:<12} {display_name:<20}")
 
-            # Compress with all methods
-            results = compress_mesh_all_methods(
-                mesh_path, num_points, methods_config, device
-            )
+            # Load points
+            if use_presampled:
+                points, min_bound, max_bound = load_presampled_points(input_path)
+                # Convert filename from .npz to .pkl for output
+                base_name = input_file.replace('.npz', '')
+            else:
+                points, min_bound, max_bound = sample_and_normalize_mesh(input_path, num_points)
+                # Get base name without mesh extension
+                base_name = input_file.replace('.obj', '').replace('.off', '').replace('.ply', '')
 
-            if results is None:
+            if points is None:
                 pbar.update(1)
                 continue
+
+            # Compress with all methods
+            results = compress_points_all_methods(
+                points, min_bound, max_bound, methods_config, device
+            )
 
             # Save results for each method
             for method_name, result in results.items():
@@ -237,12 +356,7 @@ def process_class_split(
                 os.makedirs(output_dir, exist_ok=True)
 
                 # Save compressed data
-                output_file = os.path.join(
-                    output_dir,
-                    mesh_file.replace('.obj', '.pkl')
-                            .replace('.off', '.pkl')
-                            .replace('.ply', '.pkl')
-                )
+                output_file = os.path.join(output_dir, base_name + '.pkl')
 
                 with open(output_file, 'wb') as f:
                     pickle.dump(result['data'], f)
@@ -260,35 +374,43 @@ def process_class_split(
 
 def process_dataset(
     input_dir, output_base_dir, methods_config,
-    num_points=2048, device='cpu'
+    num_points=2048, device='cpu', sampled_dir=None
 ):
     """
     Process entire ModelNet40 dataset with all compression methods.
 
     Args:
-        input_dir: root directory of ModelNet40
+        input_dir: root directory of ModelNet40 (used for class discovery)
         output_base_dir: root directory for compressed output
         methods_config: dict of method configurations
-        num_points: number of points to sample
+        num_points: number of points to sample (only if sampled_dir is None)
         device: 'cpu' or 'cuda'
+        sampled_dir: directory containing pre-sampled point clouds (preferred)
     """
     # Initialize logging data
     log_data = {
         'config': {
             'num_points': num_points,
             'device': device,
-            'methods': methods_config
+            'methods': methods_config,
+            'sampled_dir': sampled_dir
         },
         'results': {}
     }
 
+    # Determine source directory for class discovery
+    source_dir = sampled_dir if sampled_dir else input_dir
+
     # Get all classes
-    classes = sorted([d for d in os.listdir(input_dir)
-                     if os.path.isdir(os.path.join(input_dir, d))])
+    classes = sorted([d for d in os.listdir(source_dir)
+                     if os.path.isdir(os.path.join(source_dir, d))])
 
     print(f"\nFound {len(classes)} classes")
     print(f"Methods: {list(methods_config.keys())}")
-    print(f"Sampling {num_points} points per mesh")
+    if sampled_dir:
+        print(f"Using pre-sampled point clouds from: {sampled_dir}")
+    else:
+        print(f"Sampling {num_points} points per mesh (legacy mode)")
     print(f"Device: {device}\n")
 
     # Process each split
@@ -310,7 +432,8 @@ def process_dataset(
         for class_name in classes:
             class_stats = process_class_split(
                 class_name, split, input_dir, output_base_dir,
-                methods_config, num_points, device, log_data
+                methods_config, num_points, device, log_data,
+                sampled_dir=sampled_dir
             )
 
             if class_stats is None:
@@ -370,16 +493,29 @@ def process_dataset(
 
 def main():
     parser = argparse.ArgumentParser(
-        description='Compress ModelNet40 with all compression methods'
+        description='Compress ModelNet40 with all compression methods',
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog="""
+Examples:
+    # Recommended: Use pre-sampled point clouds for fair comparison
+    python sample_pointclouds.py --output_dir data/sampled_pointclouds
+    python compress_dataset.py --sampled_dir data/sampled_pointclouds
+
+    # Legacy: Sample from meshes (not recommended for fair comparison)
+    python compress_dataset.py --input_dir data/ModelNet40
+        """
     )
     parser.add_argument('--input_dir', type=str,
                         default='data/ModelNet40',
-                        help='Input directory (ModelNet40 root)')
+                        help='Input directory (ModelNet40 root, used for legacy mode)')
+    parser.add_argument('--sampled_dir', type=str,
+                        default=None,
+                        help='Directory with pre-sampled point clouds (recommended for fair comparison)')
     parser.add_argument('--output_dir', type=str,
                         default='data/compressed_modelnet40',
                         help='Output directory for compressed data')
     parser.add_argument('--num_points', type=int, default=2048,
-                        help='Number of points to sample per mesh')
+                        help='Number of points to sample per mesh (only used in legacy mode)')
     parser.add_argument('--device', type=str, default='cpu',
                         choices=['cpu', 'cuda'],
                         help='Device for computation')
@@ -397,9 +533,19 @@ def main():
 
     # Configure methods
     methods_config = {
-        # Binary encoder methods (existing)
+        # Binary encoder methods (existing - row-major ordering)
         'binary_encoder_distance': {'slices': args.slices},
         'binary_encoder_approx': {'slices': args.slices},
+
+        # Space-filling curve methods (Morton - Z-order curve)
+        # Better spatial locality than row-major, often better compression
+        'spacefilling_morton_approx': {'slices': args.slices},
+        'spacefilling_morton_distance': {'slices': args.slices},
+
+        # Space-filling curve methods (Hilbert curve)
+        # Best spatial locality, optimal for sequence models
+        'spacefilling_hilbert_approx': {'slices': args.slices},
+        'spacefilling_hilbert_distance': {'slices': args.slices},
 
         # Efficient SC-encoded compression methods
         'octree_sc': {'max_depth': args.octree_depth, 'bits_per_coord': 8},
@@ -421,7 +567,12 @@ def main():
     print(f"\n{'='*70}")
     print("ModelNet40 Compression Pipeline")
     print(f"{'='*70}")
-    print(f"Input: {args.input_dir}")
+    if args.sampled_dir:
+        print(f"Pre-sampled points: {args.sampled_dir}")
+    else:
+        print(f"Input meshes: {args.input_dir}")
+        print("WARNING: Using legacy mode (sampling from meshes).")
+        print("         For fair comparison, use --sampled_dir with pre-sampled points.")
     print(f"Output: {args.output_dir}")
     print(f"Methods: {len(methods_config)}")
     print(f"{'='*70}\n")
@@ -435,7 +586,8 @@ def main():
         args.output_dir,
         methods_config,
         args.num_points,
-        args.device
+        args.device,
+        sampled_dir=args.sampled_dir
     )
 
 

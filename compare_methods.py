@@ -44,6 +44,10 @@ warnings.filterwarnings('ignore')
 sys.path.append(os.path.dirname(os.path.abspath(__file__)))
 
 from encoders.compression_methods import METHOD_CATEGORIES
+from encoders.spacefilling_encoder import (
+    spacefilling_sc_decoder,
+    spacefilling_decoder
+)
 
 
 def get_fscore_threshold(method_name, compressed_data, default_slices=32):
@@ -256,6 +260,20 @@ def decompress_to_points(compressed_data):
 
             return points
 
+        elif 'spacefilling' in method:
+            # Decompress space-filling curve format (Morton or Hilbert)
+            encoded = compressed_data['encoded']
+            slices = compressed_data['slices']
+            curve_type = compressed_data.get('curve_type', 'morton')
+
+            decoded_bitarr, min_bound, max_bound, curve_type_decoded = spacefilling_sc_decoder(encoded)
+            size = max_bound - min_bound
+
+            # Use the curve type from the decoded header if available
+            points = spacefilling_decoder(decoded_bitarr, slices, size, min_bound, curve_type_decoded)
+
+            return points
+
         elif method == 'voxel_grid':
             # Decompress voxel grid (SC encoded format)
             from bitarray.util import sc_decode
@@ -441,10 +459,58 @@ def decompress_to_points(compressed_data):
         return None
 
 
-def load_original_points(mesh_file, num_points=2048):
+def load_presampled_points(npz_file):
     """
-    Load and sample original mesh for ground truth comparison.
+    Load pre-sampled point cloud from .npz file.
+
+    Args:
+        npz_file: path to .npz file created by sample_pointclouds.py
+
+    Returns:
+        points (np.ndarray): Normalized point cloud, or None if error
     """
+    try:
+        data = np.load(npz_file)
+        return data['points']
+    except Exception as e:
+        return None
+
+
+def load_original_points(mesh_file, num_points=2048, sampled_dir=None):
+    """
+    Load original points for ground truth comparison.
+
+    If sampled_dir is provided, loads pre-sampled points from there.
+    Otherwise, samples from the mesh (legacy behavior, not recommended).
+
+    Args:
+        mesh_file: path to .off mesh file
+        num_points: number of points to sample (only used in legacy mode)
+        sampled_dir: directory with pre-sampled point clouds (recommended)
+
+    Returns:
+        points (np.ndarray): Normalized point cloud, or None if error
+    """
+    # Try to load pre-sampled points first
+    if sampled_dir:
+        # Convert mesh path to sampled path
+        # e.g., data/ModelNet40/airplane/test/airplane_0001.off
+        # -> data/sampled_pointclouds/airplane/test/airplane_0001.npz
+        parts = mesh_file.replace('\\', '/').split('/')
+        # Find the class/split/filename pattern
+        for i, part in enumerate(parts):
+            if part in ['train', 'test'] and i >= 1:
+                class_name = parts[i-1]
+                split = part
+                filename = parts[i+1] if i+1 < len(parts) else None
+                if filename:
+                    base_name = filename.replace('.off', '').replace('.obj', '').replace('.ply', '')
+                    npz_path = os.path.join(sampled_dir, class_name, split, base_name + '.npz')
+                    if os.path.exists(npz_path):
+                        return load_presampled_points(npz_path)
+                break
+
+    # Legacy fallback: sample from mesh
     import open3d as o3d
     from utils.utils import normalize
 
@@ -463,7 +529,7 @@ def load_original_points(mesh_file, num_points=2048):
         return None
 
 
-def analyze_method(method_name, base_dir, original_dir, num_points=2048):
+def analyze_method(method_name, base_dir, original_dir, num_points=2048, sampled_dir=None):
     """
     Analyze a single compression method.
 
@@ -471,7 +537,8 @@ def analyze_method(method_name, base_dir, original_dir, num_points=2048):
         method_name: name of compression method
         base_dir: directory containing compressed data
         original_dir: directory containing original ModelNet40 data
-        num_points: number of points for sampling
+        num_points: number of points for sampling (only used in legacy mode)
+        sampled_dir: directory with pre-sampled point clouds (recommended)
 
     Returns:
         dict with analysis results
@@ -561,14 +628,16 @@ def analyze_method(method_name, base_dir, original_dir, num_points=2048):
                     reconstructed = decompress_to_points(compressed_data)
 
                     if reconstructed is not None:
-                        # Load original mesh
+                        # Load original points (prefer pre-sampled if available)
                         original_file = pkl_file.replace('.pkl', '.off')
                         original_path = os.path.join(
                             original_dir, class_name, split, original_file
                         )
 
-                        if os.path.exists(original_path):
-                            original_points = load_original_points(original_path, num_points)
+                        if os.path.exists(original_path) or sampled_dir:
+                            original_points = load_original_points(
+                                original_path, num_points, sampled_dir=sampled_dir
+                            )
 
                             if original_points is not None and len(reconstructed) > 0:
                                 # Sample if too many points
@@ -660,7 +729,7 @@ def analyze_method(method_name, base_dir, original_dir, num_points=2048):
     return results
 
 
-def compare_all_methods(base_dir, original_dir, output_dir, num_points=2048):
+def compare_all_methods(base_dir, original_dir, output_dir, num_points=2048, sampled_dir=None):
     """
     Compare all compression methods and generate report.
 
@@ -668,7 +737,8 @@ def compare_all_methods(base_dir, original_dir, output_dir, num_points=2048):
         base_dir: directory containing compressed data
         original_dir: directory containing original ModelNet40
         output_dir: directory for output reports and figures
-        num_points: number of points for sampling
+        num_points: number of points for sampling (only used in legacy mode)
+        sampled_dir: directory with pre-sampled point clouds (recommended)
     """
     os.makedirs(output_dir, exist_ok=True)
     os.makedirs(os.path.join(output_dir, 'figures'), exist_ok=True)
@@ -681,13 +751,19 @@ def compare_all_methods(base_dir, original_dir, output_dir, num_points=2048):
         methods = [m for m in methods if m != 'compression_log.json']
 
     print(f"\nFound {len(methods)} compression methods")
-    print(f"Methods: {methods}\n")
+    print(f"Methods: {methods}")
+    if sampled_dir:
+        print(f"Using pre-sampled points from: {sampled_dir}")
+    else:
+        print("WARNING: Using legacy mode (sampling from meshes).")
+        print("         For fair comparison, use --sampled_dir with pre-sampled points.")
+    print()
 
     # Analyze each method
     all_results = {}
 
     for method in methods:
-        result = analyze_method(method, base_dir, original_dir, num_points)
+        result = analyze_method(method, base_dir, original_dir, num_points, sampled_dir=sampled_dir)
         if result is not None:
             all_results[method] = result
 
@@ -1218,19 +1294,31 @@ def generate_visualizations(all_results, output_dir):
 
 def main():
     parser = argparse.ArgumentParser(
-        description='Compare compression methods for ModelNet40'
+        description='Compare compression methods for ModelNet40',
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog="""
+Examples:
+    # Recommended: Use pre-sampled point clouds for fair comparison
+    python compare_methods.py --sampled_dir data/sampled_pointclouds
+
+    # Legacy: Sample from meshes (not recommended - IoU will be low due to random sampling)
+    python compare_methods.py --original_dir data/ModelNet40
+        """
     )
     parser.add_argument('--compressed_dir', type=str,
                         default='data/compressed_modelnet40',
                         help='Directory containing compressed data')
     parser.add_argument('--original_dir', type=str,
                         default='data/ModelNet40',
-                        help='Directory containing original ModelNet40')
+                        help='Directory containing original ModelNet40 (legacy mode)')
+    parser.add_argument('--sampled_dir', type=str,
+                        default=None,
+                        help='Directory with pre-sampled point clouds (recommended for fair comparison)')
     parser.add_argument('--output_dir', type=str,
                         default='compression_comparison',
                         help='Directory for output reports and figures')
     parser.add_argument('--num_points', type=int, default=2048,
-                        help='Number of points for accuracy comparison')
+                        help='Number of points for accuracy comparison (only used in legacy mode)')
 
     args = parser.parse_args()
 
@@ -1238,7 +1326,11 @@ def main():
     print("COMPRESSION METHODS COMPARISON")
     print(f"{'='*80}")
     print(f"Compressed data: {args.compressed_dir}")
-    print(f"Original data: {args.original_dir}")
+    if args.sampled_dir:
+        print(f"Pre-sampled points: {args.sampled_dir}")
+    else:
+        print(f"Original data: {args.original_dir}")
+        print("WARNING: Using legacy mode. IoU metrics may be low due to random sampling.")
     print(f"Output: {args.output_dir}")
     print(f"{'='*80}\n")
 
@@ -1246,7 +1338,8 @@ def main():
         args.compressed_dir,
         args.original_dir,
         args.output_dir,
-        args.num_points
+        args.num_points,
+        sampled_dir=args.sampled_dir
     )
 
 
