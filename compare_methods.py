@@ -387,6 +387,7 @@ def analyze_method(method_name, base_dir, original_dir, num_points=2048):
     # Collect statistics per class
     chamfer_distances = []
     hausdorff_distances = []
+    all_file_sizes = []  # per-file sizes for std dev computation
 
     for class_name in tqdm(classes, desc=f"Classes ({method_name})", leave=False):
         class_stats = {
@@ -410,6 +411,7 @@ def analyze_method(method_name, base_dir, original_dir, num_points=2048):
                 class_stats[split]['total_size'] += file_size
                 results['summary']['total_files'] += 1
                 results['summary']['total_size'] += file_size
+                all_file_sizes.append(file_size)
 
                 # Compute accuracy metrics for a subset (to save time)
                 if split == 'test' and class_stats[split]['num_files'] <= 20:
@@ -469,11 +471,15 @@ def analyze_method(method_name, base_dir, original_dir, num_points=2048):
 
         results['classes'][class_name] = class_stats
 
-    # Compute summary statistics
+    # Compute summary statistics (including std dev for error bars)
     if results['summary']['total_files'] > 0:
         results['summary']['avg_file_size'] = (
             results['summary']['total_size'] / results['summary']['total_files']
         )
+        if len(all_file_sizes) > 1:
+            results['summary']['file_size_std'] = float(np.std(all_file_sizes))
+        else:
+            results['summary']['file_size_std'] = 0.0
 
     if chamfer_distances:
         results['summary']['avg_chamfer_distance'] = float(np.mean(chamfer_distances))
@@ -487,8 +493,9 @@ def analyze_method(method_name, base_dir, original_dir, num_points=2048):
     else:
         results['summary']['avg_hausdorff_distance'] = None
 
-    # Load timing from compression log
+    # Load timing from compression log (including per-class times for std dev)
     log_file = os.path.join(base_dir, 'compression_log.json')
+    per_class_avg_times = []
     if os.path.exists(log_file):
         with open(log_file, 'r') as f:
             log_data = json.load(f)
@@ -499,10 +506,27 @@ def analyze_method(method_name, base_dir, original_dir, num_points=2048):
                 if method_name in split_summary:
                     results['summary']['total_time'] += split_summary[method_name]['total_time']
 
+                # Collect per-class average times for std dev
+                split_classes = log_data['results'][split].get('classes', {})
+                for cls_name, cls_data in split_classes.items():
+                    if method_name in cls_data:
+                        cls_method = cls_data[method_name]
+                        num = cls_method.get('num_files', 0)
+                        if num > 0:
+                            per_class_avg_times.append(
+                                cls_method.get('total_time', 0) / num
+                            )
+
         if results['summary']['total_files'] > 0:
             results['summary']['avg_time_per_file'] = (
                 results['summary']['total_time'] / results['summary']['total_files']
             )
+
+        # Time per file std dev (computed from per-class averages)
+        if len(per_class_avg_times) > 1:
+            results['summary']['time_per_file_std'] = float(np.std(per_class_avg_times))
+        else:
+            results['summary']['time_per_file_std'] = 0.0
 
     # Estimate compression ratio using appropriate baseline per method type
     # Voxel/occupancy methods: baseline = raw binary occupancy grid = (resolution+1)^3 / 8 bytes
