@@ -155,7 +155,7 @@ python train.py --data_dir data/VoxelizedModelNet40 --model_type 3d --gpus 1
 tensorboard --logdir logs
 ```
 
-### Compression Study (NEW)
+### Compression Study
 ```bash
 # Quick test (5 min)
 python test_compression_pipeline.py
@@ -164,22 +164,50 @@ python test_compression_pipeline.py
 # Step 1: Pre-sample point clouds (ensures fair comparison)
 python sample_pointclouds.py --output_dir data/sampled_pointclouds
 
-# Step 2: Compress using pre-sampled points
-python compress_dataset.py --sampled_dir data/sampled_pointclouds
+# Step 2: Compress using pre-sampled points (--slices controls ALL methods)
+python compress_dataset.py --sampled_dir data/sampled_pointclouds --slices 32
 
 # Step 3: Compare methods using same pre-sampled points
 python compare_methods.py --sampled_dir data/sampled_pointclouds
 
+# Change resolution (all methods adapt automatically):
+python compress_dataset.py --sampled_dir data/sampled_pointclouds --slices 64
+
 # Legacy workflow (not recommended - random sampling affects IoU):
 # python compress_dataset.py --input_dir data/ModelNet40
 # python compare_methods.py --original_dir data/ModelNet40
-
-# Interactive pipeline
-run_compression_study.bat    # Windows
-./run_compression_study.sh   # Linux/Mac
-
-# See docs/USER_GUIDE.md for detailed usage
 ```
+
+**Resolution handling:**
+- `compress_dataset.py` uses a single `--slices` parameter for ALL methods
+  - Octree depth derived automatically: `depth = log2(slices)`
+  - Adaptive voxel params derived: `base * sub = slices`
+  - Must be a power of 2 for octree methods
+- `compare_methods.py` reads resolution from compressed file metadata — no hardcoded resolution
+  - Per-class fidelity metrics (Chamfer, Hausdorff, IoU) and per-class timing are stored in results
+  - Volumetric IoU evaluation uses the method's actual resolution from metadata
+- Timing uses `time.perf_counter()` for high-resolution measurement (compression time only, no I/O)
+
+**Outputs (`data/comparisons/`):**
+- `comparison_results.json` — per-method and per-class metrics
+- `comparison_summary.txt` — human-readable report with:
+  - Method tables (compression ratio, Chamfer, Hausdorff, IoU)
+  - Fidelity tiers based on Chamfer Distance
+  - Pareto-optimal methods
+  - Per-class compression analysis (class wins, spread, easiest/hardest classes, R^2 correlation)
+  - Per-class fidelity analysis (best/worst class per method)
+  - Compression speed by method (avg/min/max/std ms per file)
+- `figures/` — PNG visualizations:
+  - `file_size_comparison.png` — side-by-side file size + compression ratio
+  - `fidelity_comparison.png` — 3-panel (Chamfer, Hausdorff, IoU) with error bars
+  - `pareto_frontier.png` — Chamfer Distance vs Compression Ratio tradeoff
+  - `fidelity_vs_filesize.png` — scatter plot
+  - `class_wins.png` — which method wins most classes
+  - `compression_heatmap.png` — methods × classes compression ratio matrix
+  - `compression_vs_complexity.png` — scatter with R² regression lines
+  - `compression_spread.png` — box plot of per-class ratio distribution
+  - `fidelity_heatmap.png` — 3-panel per-class fidelity (Chamfer, Hausdorff, IoU)
+  - `compression_timing.png` — per-class speed distribution box plot
 
 ### Testing Configuration
 ```bash

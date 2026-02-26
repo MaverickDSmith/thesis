@@ -143,6 +143,10 @@ def _hilbert_d_to_xyz(n, d):
     """
     Convert Hilbert curve distance to 3D coordinates.
 
+    NOTE: This inverse function is not fully reliable for large n values.
+    The point-preserving curve compression methods (morton_points, hilbert_points)
+    store quantized coordinates directly rather than relying on this inverse.
+
     Args:
         n: Number of cells per dimension (must be power of 2)
         d: Hilbert distance
@@ -164,7 +168,6 @@ def _hilbert_d_to_xyz(n, d):
         d %= s * s * s
         s *= 2
 
-    # Adjust for the inverse operation
     return x, y, z
 
 

@@ -216,7 +216,7 @@ def compress_points_all_methods(
 
     for method_name, config in methods_config.items():
         try:
-            start_time = time.time()
+            start_time = time.perf_counter()
 
             if method_name.startswith('binary_encoder_'):
                 # Use binary_encoder methods
@@ -249,7 +249,7 @@ def compress_points_all_methods(
                     **config
                 )
 
-            elapsed_time = time.time() - start_time
+            elapsed_time = time.perf_counter() - start_time
 
             results[method_name] = {
                 'data': compressed,
@@ -374,7 +374,7 @@ def process_class_split(
 
 def process_dataset(
     input_dir, output_base_dir, methods_config,
-    num_points=2048, device='cpu', sampled_dir=None
+    num_points=2048, device='cpu', sampled_dir=None, classes_filter=None
 ):
     """
     Process entire ModelNet40 dataset with all compression methods.
@@ -386,6 +386,7 @@ def process_dataset(
         num_points: number of points to sample (only if sampled_dir is None)
         device: 'cpu' or 'cuda'
         sampled_dir: directory containing pre-sampled point clouds (preferred)
+        classes_filter: list of class names to process (None = all)
     """
     # Initialize logging data
     log_data = {
@@ -404,6 +405,14 @@ def process_dataset(
     # Get all classes
     classes = sorted([d for d in os.listdir(source_dir)
                      if os.path.isdir(os.path.join(source_dir, d))])
+
+    # Filter classes if specified
+    if classes_filter is not None:
+        available = set(classes)
+        missing = [c for c in classes_filter if c not in available]
+        if missing:
+            print(f"WARNING: Classes not found: {missing}")
+        classes = sorted([c for c in classes if c in set(classes_filter)])
 
     print(f"\nFound {len(classes)} classes")
     print(f"Methods: {list(methods_config.keys())}")
@@ -522,41 +531,71 @@ Examples:
     parser.add_argument('--methods', type=str, nargs='+',
                         default='all',
                         help='Methods to use (default: all)')
+    parser.add_argument('--classes', type=str, nargs='+',
+                        default='all',
+                        help='Classes to process (default: all). E.g. --classes airplane chair table')
     parser.add_argument('--slices', type=int, default=32,
-                        help='Voxel resolution for binary_encoder methods')
-    parser.add_argument('--octree_depth', type=int, default=5,
-                        help='Maximum depth for octree methods (default 5 gives 2^5=32 resolution)')
-    parser.add_argument('--voxel_resolution', type=int, default=32,
-                        help='Resolution for voxel-based methods')
+                        help='Voxel resolution for ALL methods (voxels per axis). '
+                             'Must be a power of 2 for octree methods.')
 
     args = parser.parse_args()
 
-    # Configure methods
+    # Derive consistent parameters from --slices
+    slices = args.slices
+
+    # Octree depth: 2^depth = slices (e.g., slices=32 → depth=5)
+    import math
+    octree_depth = int(math.log2(slices))
+    if 2 ** octree_depth != slices:
+        print(f"WARNING: --slices={slices} is not a power of 2. "
+              f"Octree methods will use depth={octree_depth} "
+              f"(effective resolution={2**octree_depth}).")
+
+    # Adaptive voxel: find base_resolution * sub_resolution = slices
+    # Prefer base_resolution=8 when possible for good locality
+    if slices >= 8 and slices % 8 == 0:
+        adaptive_base = 8
+        adaptive_sub = slices // 8
+    elif slices >= 4 and slices % 4 == 0:
+        adaptive_base = 4
+        adaptive_sub = slices // 4
+    else:
+        adaptive_base = slices
+        adaptive_sub = 1
+
+    # Configure methods — all voxel methods use the same effective resolution
     methods_config = {
         # Binary encoder methods (existing - row-major ordering)
-        'binary_encoder_distance': {'slices': args.slices},
-        'binary_encoder_approx': {'slices': args.slices},
+        'binary_encoder_distance': {'slices': slices},
+        'binary_encoder_approx': {'slices': slices},
 
         # Space-filling curve methods (Morton - Z-order curve)
-        # Better spatial locality than row-major, often better compression
-        'spacefilling_morton_approx': {'slices': args.slices},
-        'spacefilling_morton_distance': {'slices': args.slices},
+        'spacefilling_morton_approx': {'slices': slices},
+        'spacefilling_morton_distance': {'slices': slices},
 
         # Space-filling curve methods (Hilbert curve)
-        # Best spatial locality, optimal for sequence models
-        'spacefilling_hilbert_approx': {'slices': args.slices},
-        'spacefilling_hilbert_distance': {'slices': args.slices},
+        'spacefilling_hilbert_approx': {'slices': slices},
+        'spacefilling_hilbert_distance': {'slices': slices},
 
-        # Efficient SC-encoded compression methods
-        'octree_sc': {'max_depth': args.octree_depth, 'bits_per_coord': 8},
-        'binary_octree_sc': {'max_depth': args.octree_depth},
-        'voxel_grid': {'resolution': args.voxel_resolution},
-        # Note: kdtree_sc removed - it's just quantized points in KD-tree traversal order,
-        # essentially the same as quantized_points. Use quantized_points instead.
-        'rle_voxel': {'resolution': args.voxel_resolution},
+        # Octree methods — depth derived from slices (2^depth = slices)
+        'octree_sc': {'max_depth': octree_depth, 'bits_per_coord': 8},
+        'binary_octree_sc': {'max_depth': octree_depth},
+
+        # Dense voxel methods — resolution = slices directly
+        'voxel_grid': {'resolution': slices},
+        'rle_voxel': {'resolution': slices},
+
+        # Point-preserving methods (resolution-independent)
         'quantized_points': {'bits': 16},
-        # base_resolution=8 * sub_resolution=4 = 32 effective max resolution
-        'adaptive_voxel_sc': {'base_resolution': 8, 'sub_resolution': 4, 'density_threshold': 5},
+        'morton_points': {'bits_per_coord': 10},
+        'hilbert_points': {'bits_per_coord': 10},
+
+        # Adaptive voxel — base * sub = slices for equivalent max resolution
+        'adaptive_voxel_sc': {
+            'base_resolution': adaptive_base,
+            'sub_resolution': adaptive_sub,
+            'density_threshold': 5,
+        },
     }
 
     # Filter methods if specified
@@ -574,7 +613,13 @@ Examples:
         print("WARNING: Using legacy mode (sampling from meshes).")
         print("         For fair comparison, use --sampled_dir with pre-sampled points.")
     print(f"Output: {args.output_dir}")
+    print(f"Resolution: {slices} voxels/axis "
+          f"(octree depth={octree_depth}, "
+          f"adaptive={adaptive_base}x{adaptive_sub})")
     print(f"Methods: {len(methods_config)}")
+    classes_filter = None if args.classes == 'all' else args.classes
+    if classes_filter:
+        print(f"Classes: {classes_filter}")
     print(f"{'='*70}\n")
 
     # Create output directory
@@ -587,7 +632,8 @@ Examples:
         methods_config,
         args.num_points,
         args.device,
-        sampled_dir=args.sampled_dir
+        sampled_dir=args.sampled_dir,
+        classes_filter=classes_filter
     )
 
 

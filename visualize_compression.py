@@ -13,6 +13,7 @@ Controls:
 
 import os
 import sys
+import math
 import numpy as np
 import open3d as o3d
 import argparse
@@ -23,7 +24,11 @@ from encoders.binary_encoder import binary_encoder_torch, sc_encoder, sc_decoder
 from encoders.compression_methods import (
     COMPRESSION_METHODS, METHOD_CATEGORIES,
     decompress_binary_octree_sc, decompress_octree_sc,
-    decompress_adaptive_voxel_sc
+    decompress_adaptive_voxel_sc, decompress_curve_sorted_points
+)
+from encoders.spacefilling_encoder import (
+    spacefilling_encoder_torch, spacefilling_sc_encoder,
+    spacefilling_sc_decoder, spacefilling_decoder
 )
 import torch
 
@@ -90,6 +95,49 @@ def decompress_binary_encoder(compressed_data):
     return points
 
 
+def compress_with_spacefilling_encoder(points, method, curve_type, slices=32):
+    """Compress using space-filling curve encoder (Morton or Hilbert)."""
+    min_bound = np.min(points, axis=0)
+    max_bound = np.max(points, axis=0)
+
+    pcd_tensor = torch.from_numpy(points).float()
+    min_bound_tensor = torch.from_numpy(min_bound).float()
+    max_bound_tensor = torch.from_numpy(max_bound).float()
+
+    grid, num_ones, min_bound_binary, max_bound_binary = spacefilling_encoder_torch(
+        pcd=pcd_tensor,
+        slices=slices,
+        min_bound=min_bound_tensor,
+        max_bound=max_bound_tensor,
+        voxel_size=1.0,
+        occupancy_threshold=1,
+        method=method,
+        curve_type=curve_type,
+        return_tensor=False
+    )
+
+    encoded = spacefilling_sc_encoder(grid, min_bound_binary, max_bound_binary, curve_type)
+
+    return {
+        'encoded': encoded,
+        'slices': slices,
+        'curve_type': curve_type,
+        'method': f'spacefilling_{curve_type}_{method}'
+    }
+
+
+def decompress_spacefilling_encoder(compressed_data):
+    """Decompress spacefilling encoder format back to voxel center points."""
+    encoded = compressed_data['encoded']
+    slices = compressed_data['slices']
+
+    decoded_bitarr, min_bound, max_bound, curve_type = spacefilling_sc_decoder(encoded)
+    size = max_bound - min_bound
+    points = spacefilling_decoder(decoded_bitarr, slices, size, min_bound, curve_type)
+
+    return points
+
+
 def get_encoded_size(encoded):
     """Get size in bytes of encoded data (handles both bytes and bitarray)."""
     if isinstance(encoded, bytes):
@@ -111,6 +159,18 @@ def compress_and_decompress(points, method_name, config):
         reconstructed = decompress_binary_encoder(compressed)
         compressed_size = get_encoded_size(compressed['encoded'])
 
+    elif method_name.startswith('spacefilling_'):
+        # Format: spacefilling_{curve_type}_{method}
+        parts = method_name.split('_')
+        curve_type = parts[1]  # 'morton' or 'hilbert'
+        encoder_method = parts[2]  # 'distance' or 'approx'
+        compressed = compress_with_spacefilling_encoder(
+            points, method=encoder_method, curve_type=curve_type,
+            slices=config.get('slices', 32)
+        )
+        reconstructed = decompress_spacefilling_encoder(compressed)
+        compressed_size = get_encoded_size(compressed['encoded'])
+
     else:
         compress_fn = COMPRESSION_METHODS[method_name]
         compressed = compress_fn(points, min_bound, max_bound, **config)
@@ -129,6 +189,8 @@ def compress_and_decompress(points, method_name, config):
             reconstructed = decompress_rle_voxel(compressed)
         elif method_name == 'quantized_points':
             reconstructed = decompress_quantized_points(compressed)
+        elif method_name in ('morton_points', 'hilbert_points'):
+            reconstructed = decompress_curve_sorted_points(compressed)
         else:
             raise ValueError(f"Unknown method: {method_name}")
 
@@ -489,16 +551,54 @@ def main():
         print(f"ERROR: Could not load mesh: {e}")
         return
 
-    # Define methods to compare
+    # Derive parameters from slices (same logic as compress_dataset.py)
+    slices = args.slices
+    octree_depth = int(math.log2(slices))
+
+    # Adaptive voxel: base * sub = slices
+    # Pick factors that keep sub_resolution reasonable (2-8)
+    for sub in [4, 2, 8]:
+        if slices % sub == 0:
+            adaptive_base = slices // sub
+            adaptive_sub = sub
+            break
+    else:
+        adaptive_base = slices
+        adaptive_sub = 1
+
+    # Define methods to compare — all methods used by compress_dataset.py
     methods_config = {
-        'binary_encoder_distance': {'slices': args.slices},
-        'binary_encoder_approx': {'slices': args.slices},
-        'voxel_grid': {'resolution': args.slices},
-        'rle_voxel': {'resolution': args.slices},
-        'binary_octree_sc': {'max_depth': 6},
-        'adaptive_voxel_sc': {'base_resolution': 16, 'sub_resolution': 4, 'density_threshold': 5},
-        'octree_sc': {'max_depth': 6, 'bits_per_coord': 8},
+        # Binary encoder methods (row-major ordering)
+        'binary_encoder_distance': {'slices': slices},
+        'binary_encoder_approx': {'slices': slices},
+
+        # Space-filling curve methods (Morton)
+        'spacefilling_morton_approx': {'slices': slices},
+        'spacefilling_morton_distance': {'slices': slices},
+
+        # Space-filling curve methods (Hilbert)
+        'spacefilling_hilbert_approx': {'slices': slices},
+        'spacefilling_hilbert_distance': {'slices': slices},
+
+        # Voxel grid methods
+        'voxel_grid': {'resolution': slices},
+        'rle_voxel': {'resolution': slices},
+
+        # Octree methods — depth derived from slices
+        'binary_octree_sc': {'max_depth': octree_depth},
+        'octree_sc': {'max_depth': octree_depth, 'bits_per_coord': 8},
+
+        # Adaptive voxel
+        'adaptive_voxel_sc': {
+            'base_resolution': adaptive_base,
+            'sub_resolution': adaptive_sub,
+            'density_threshold': 5,
+        },
+
+        # Point-preserving methods
         'quantized_points': {'bits': 16},
+        'morton_points': {'bits_per_coord': 10},
+        'hilbert_points': {'bits_per_coord': 10},
     }
 
     # Create and run visualizer

@@ -949,7 +949,163 @@ def compress_quantized_points(points, min_bound, max_bound, bits=16):
 
 
 # ============================================================================
-# Method 9: Adaptive Voxel Grid (Novel)
+# Method 9: Morton/Hilbert Curve Point Compression (Standard approach)
+# ============================================================================
+
+def _compress_curve_sorted_points(points, min_bound, max_bound, bits_per_coord, curve_type):
+    """
+    Compress points using space-filling curve sorting with delta encoding.
+
+    This is the standard approach used in real-world point cloud compression
+    (Draco, G-PCC): quantize points, compute curve indices, sort by curve
+    index, and delta-encode the sorted indices.
+
+    For decoding we store the sorted quantized coordinates directly (not curve
+    indices), since the 3D Hilbert inverse is complex. This matches the Draco
+    approach where sorted coordinates are stored with predictive coding.
+
+    Args:
+        points: (N, 3) array of points
+        min_bound: (3,) minimum bounds
+        max_bound: (3,) maximum bounds
+        bits_per_coord: bits per coordinate for quantization
+        curve_type: 'morton' or 'hilbert'
+
+    Returns:
+        dict with compressed data and metadata
+    """
+    from encoders.spacefilling_encoder import xyz_to_morton
+    from encoders.spacefilling_encoder import _hilbert_xyz_to_d
+
+    # Quantize points to integer grid
+    size = max_bound - min_bound
+    size = np.where(size == 0, 1.0, size)
+    max_val = (2 ** bits_per_coord) - 1
+
+    normalized = (points - min_bound) / size
+    normalized = np.clip(normalized, 0, 1)
+    quantized = (normalized * max_val).astype(np.uint32)
+    quantized = np.clip(quantized, 0, max_val)
+
+    # Compute curve index for each point
+    n_points = len(points)
+    curve_indices = np.zeros(n_points, dtype=np.int64)
+
+    if curve_type == 'morton':
+        for i in range(n_points):
+            curve_indices[i] = xyz_to_morton(
+                int(quantized[i, 0]), int(quantized[i, 1]), int(quantized[i, 2])
+            )
+    else:  # hilbert
+        # Hilbert requires power-of-2 grid size
+        n = 1
+        while n < (max_val + 1):
+            n *= 2
+        for i in range(n_points):
+            curve_indices[i] = _hilbert_xyz_to_d(
+                n, int(quantized[i, 0]), int(quantized[i, 1]), int(quantized[i, 2])
+            )
+
+    # Sort points by curve index (this is the key step — spatial locality)
+    sort_order = np.argsort(curve_indices)
+    sorted_quantized = quantized[sort_order]
+
+    # Delta encode the sorted quantized coordinates per axis
+    # First point is stored absolute, rest as deltas from previous point
+    # Deltas can be negative, so we use signed encoding (offset by max_val)
+    deltas = np.zeros_like(sorted_quantized, dtype=np.int32)
+    deltas[0] = sorted_quantized[0]
+    if n_points > 1:
+        deltas[1:] = sorted_quantized[1:].astype(np.int32) - sorted_quantized[:-1].astype(np.int32)
+
+    # Offset deltas to make them non-negative: delta + max_val
+    # Range of deltas: [-max_val, +max_val], after offset: [0, 2*max_val]
+    offset_deltas = deltas.copy()
+    offset_deltas[1:] = deltas[1:] + max_val  # first row stays absolute
+    delta_bits_per_val = (2 * max_val).bit_length()  # bits needed for offset deltas
+
+    # Pack as bitarray
+    point_bits = bitarray()
+    # First point: 3 absolute coords at bits_per_coord each
+    for coord in sorted_quantized[0]:
+        point_bits.extend(bitarray(format(int(coord), f'0{bits_per_coord}b')))
+    # Remaining points: 3 offset deltas at delta_bits_per_val each
+    for i in range(1, n_points):
+        for j in range(3):
+            val = int(offset_deltas[i, j])
+            point_bits.extend(bitarray(format(val, f'0{delta_bits_per_val}b')))
+
+    # Encode header
+    bounds_bits = bitarray()
+    for val in min_bound:
+        bounds_bits.extend(bitarray(float_to_binary32(val)))
+    for val in max_bound:
+        bounds_bits.extend(bitarray(float_to_binary32(val)))
+
+    # curve_type (8 bits) + bits_per_coord (8 bits) + num_points (32 bits)
+    header_bits = bitarray()
+    curve_byte = 0 if curve_type == 'morton' else 1
+    header_bits.frombytes(struct.pack('B', curve_byte))
+    header_bits.frombytes(struct.pack('B', bits_per_coord))
+    header_bits.frombytes(struct.pack('>I', n_points))
+
+    # Combine: bounds (192) + header (48) + point data
+    combined = bounds_bits + header_bits + point_bits
+    encoded = sc_encode(combined)
+
+    return {
+        'encoded': encoded,
+        'bits_per_coord': bits_per_coord,
+        'num_points': n_points,
+        'curve_type': curve_type,
+        'method': f'{curve_type}_points'
+    }
+
+
+def compress_morton_points(points, min_bound, max_bound, bits_per_coord=10):
+    """
+    Compress points using Morton curve sorting with delta encoding.
+
+    Standard point cloud compression approach: quantize → compute Morton
+    codes → sort → delta encode → SC compress.
+
+    Args:
+        points: (N, 3) array of points
+        min_bound: (3,) minimum bounds
+        max_bound: (3,) maximum bounds
+        bits_per_coord: bits per coordinate for quantization (default 10)
+
+    Returns:
+        dict with compressed data and metadata
+    """
+    return _compress_curve_sorted_points(
+        points, min_bound, max_bound, bits_per_coord, 'morton'
+    )
+
+
+def compress_hilbert_points(points, min_bound, max_bound, bits_per_coord=10):
+    """
+    Compress points using Hilbert curve sorting with delta encoding.
+
+    Standard point cloud compression approach: quantize → compute Hilbert
+    codes → sort → delta encode → SC compress.
+
+    Args:
+        points: (N, 3) array of points
+        min_bound: (3,) minimum bounds
+        max_bound: (3,) maximum bounds
+        bits_per_coord: bits per coordinate for quantization (default 10)
+
+    Returns:
+        dict with compressed data and metadata
+    """
+    return _compress_curve_sorted_points(
+        points, min_bound, max_bound, bits_per_coord, 'hilbert'
+    )
+
+
+# ============================================================================
+# Method 10: Adaptive Voxel Grid (Novel)
 # ============================================================================
 
 def compress_adaptive_voxel(points, min_bound, max_bound, base_resolution=16, density_threshold=10):
@@ -1400,6 +1556,8 @@ COMPRESSION_METHODS = {
     'rle_voxel': compress_rle_voxel,
     'quantized_points': compress_quantized_points,
     'adaptive_voxel_sc': compress_adaptive_voxel_sc,
+    'morton_points': compress_morton_points,
+    'hilbert_points': compress_hilbert_points,
 }
 
 # Method categories for fair comparison
@@ -1412,6 +1570,8 @@ METHOD_CATEGORIES = {
     'adaptive_voxel_sc': 'voxel',
     'octree_sc': 'point',
     'quantized_points': 'point',
+    'morton_points': 'point',
+    'hilbert_points': 'point',
     # For binary_encoder methods (handled separately in compress_dataset.py)
     'binary_encoder_distance': 'voxel',
     'binary_encoder_approx': 'voxel',
@@ -1863,6 +2023,73 @@ def decompress_octree_sc(compressed_data):
     return np.array(points)
 
 
+def decompress_curve_sorted_points(compressed_data):
+    """
+    Decompress Morton/Hilbert curve sorted points back to point cloud.
+
+    Reverses the curve-sorting compression:
+    1. SC decode → extract header
+    2. Read first point (absolute quantized coords)
+    3. Read remaining points as offset deltas, reconstruct quantized coords
+    4. Dequantize to original coordinate space
+
+    Returns:
+        np.ndarray (N, 3) of points
+    """
+    encoded = compressed_data['encoded']
+
+    # Decode SC encoding
+    decoded = sc_decode(encoded)
+
+    # Extract bounds (192 bits)
+    header_bytes = decoded[:192].tobytes()
+    bounds = struct.unpack('!6f', header_bytes)
+    min_bound = np.array(bounds[:3], dtype=np.float32)
+    max_bound = np.array(bounds[3:], dtype=np.float32)
+
+    # Extract header: curve_type (8) + bits_per_coord (8) + num_points (32)
+    bits_per_coord = struct.unpack('B', decoded[200:208].tobytes())[0]
+    num_points = struct.unpack('>I', decoded[208:240].tobytes())[0]
+
+    max_val = (2 ** bits_per_coord) - 1
+    delta_bits_per_val = (2 * max_val).bit_length()
+
+    # Extract point data
+    point_data = decoded[240:]
+
+    def read_bits(start, width):
+        """Read an integer from bitarray at given position."""
+        val = 0
+        for bit in point_data[start:start + width]:
+            val = (val << 1) | bit
+        return val
+
+    # Read first point (absolute)
+    quantized = np.zeros((num_points, 3), dtype=np.int32)
+    bit_idx = 0
+    for j in range(3):
+        quantized[0, j] = read_bits(bit_idx, bits_per_coord)
+        bit_idx += bits_per_coord
+
+    # Read remaining points (offset deltas)
+    for i in range(1, num_points):
+        for j in range(3):
+            if bit_idx + delta_bits_per_val > len(point_data):
+                break
+            offset_delta = read_bits(bit_idx, delta_bits_per_val)
+            # Remove offset: actual_delta = offset_delta - max_val
+            quantized[i, j] = quantized[i - 1, j] + (offset_delta - max_val)
+            bit_idx += delta_bits_per_val
+
+    # Dequantize
+    size = max_bound - min_bound
+    size = np.where(size == 0, 1.0, size)
+    normalized = quantized.astype(np.float64) / max_val
+    points = min_bound + normalized * size
+
+    return points
+
+
 def decompress_kdtree_sc(compressed_data):
     """
     Decompress K-D tree SC format back to points.
@@ -2034,6 +2261,9 @@ def decompress_to_points(compressed_data):
 
         elif method == 'adaptive_voxel_sc':
             return decompress_adaptive_voxel_sc(compressed_data)
+
+        elif method in ('morton_points', 'hilbert_points'):
+            return decompress_curve_sorted_points(compressed_data)
 
         # Legacy methods (kept for backwards compatibility)
         elif method == 'binary_octree':
